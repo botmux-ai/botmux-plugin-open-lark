@@ -1,6 +1,6 @@
 {
   "name": "@botmux-ai/plugin-open-lark",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Official Botmux IM User Bridge and lightweight MCP client plugin for self-hosted Open Lark /agent/v1 services.",
   "type": "module",
   "keywords": [

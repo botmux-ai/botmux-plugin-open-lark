@@ -329,7 +329,7 @@ export async function handleJsonRpcMessage(
         },
         serverInfo: {
           name: PACKAGE_NAME,
-          version: '0.1.0',
+          version: '0.1.1',
         },
       },
     };
