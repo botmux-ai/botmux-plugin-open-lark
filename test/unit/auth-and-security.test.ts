@@ -17,6 +17,7 @@ function fakeReq(opts: {
   host?: string;
   authorization?: string | string[];
   origin?: string;
+  pluginId?: string | string[];
 }): http.IncomingMessage {
   return {
     socket: { remoteAddress: opts.remoteAddress ?? '127.0.0.1' },
@@ -24,6 +25,7 @@ function fakeReq(opts: {
       ...(opts.host !== undefined ? { host: opts.host } : { host: '127.0.0.1:18950' }),
       ...(opts.authorization !== undefined ? { authorization: opts.authorization } : {}),
       ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts.pluginId !== undefined ? { 'x-botmux-plugin-id': opts.pluginId } : {}),
     },
   } as unknown as http.IncomingMessage;
 }
@@ -105,11 +107,33 @@ describe('timingSafeEqual auth, loopback enforcement, redaction, and 0600 filesy
     assert.equal(badHost.ok, false);
     assert.equal(badHost.status, 403);
 
-    // Valid loopback + exact Bearer token => ok
-    const valid = authorizeImUserBridgeRequest({
+    // Missing or mismatched X-Botmux-Plugin-Id when expectedPluginId is enforced => 401
+    const missingPluginId = authorizeImUserBridgeRequest({
       req: fakeReq({ authorization: `Bearer ${token}` }),
       boundPort: 18950,
       expectedToken: token,
+      expectedPluginId: 'open-lark',
+    });
+    assert.equal(missingPluginId.ok, false);
+    assert.equal(missingPluginId.status, 401);
+    assert.equal(missingPluginId.code, 'invalid_plugin_id');
+
+    const wrongPluginId = authorizeImUserBridgeRequest({
+      req: fakeReq({ authorization: `Bearer ${token}`, pluginId: 'other-plugin' }),
+      boundPort: 18950,
+      expectedToken: token,
+      expectedPluginId: 'open-lark',
+    });
+    assert.equal(wrongPluginId.ok, false);
+    assert.equal(wrongPluginId.status, 401);
+    assert.equal(wrongPluginId.code, 'invalid_plugin_id');
+
+    // Valid loopback + exact Bearer token + matching pluginId => ok
+    const valid = authorizeImUserBridgeRequest({
+      req: fakeReq({ authorization: `Bearer ${token}`, pluginId: 'open-lark' }),
+      boundPort: 18950,
+      expectedToken: token,
+      expectedPluginId: 'open-lark',
     });
     assert.equal(valid.ok, true);
   });

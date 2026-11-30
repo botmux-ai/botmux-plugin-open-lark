@@ -81,11 +81,13 @@ export type AuthVerdict =
  * - Enforces loopback peer address, loopback Host header, and no Origin header
  * - Requires `BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN` to be configured (fail-closed 403 otherwise)
  * - Requires `Authorization: Bearer <token>` matching via `crypto.timingSafeEqual` (401/403 otherwise)
+ * - When `expectedPluginId` is supplied, requires `X-Botmux-Plugin-Id` matching via `crypto.timingSafeEqual` (401 otherwise)
  */
 export function authorizeImUserBridgeRequest(opts: {
   req: http.IncomingMessage;
   boundPort: number;
   expectedToken: string | undefined;
+  expectedPluginId?: string;
 }): AuthVerdict {
   if (!isLoopbackRemoteAddress(opts.req.socket?.remoteAddress)) {
     return { ok: false, status: 403, code: 'forbidden_remote', message: 'Loopback access only' };
@@ -124,6 +126,19 @@ export function authorizeImUserBridgeRequest(opts: {
       code: 'invalid_bearer_token',
       message: 'Invalid Authorization: Bearer token.',
     };
+  }
+
+  const expectedPluginId = opts.expectedPluginId?.trim();
+  if (expectedPluginId) {
+    const providedPluginId = singleHeader(opts.req.headers, 'x-botmux-plugin-id');
+    if (!providedPluginId || !timingSafeTokenEqual(providedPluginId, expectedPluginId)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'invalid_plugin_id',
+        message: 'Missing or mismatched X-Botmux-Plugin-Id header.',
+      };
+    }
   }
 
   return { ok: true };

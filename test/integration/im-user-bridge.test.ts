@@ -14,9 +14,14 @@ async function bridgeJsonCall(opts: {
   method: 'GET' | 'POST';
   path: string;
   token?: string;
+  pluginId?: string | null;
   body?: unknown;
   extraHeaders?: Record<string, string>;
 }): Promise<{ status: number; json: Record<string, unknown>; rawText: string }> {
+  const pluginIdHeader: Record<string, string> =
+    opts.pluginId === null
+      ? {}
+      : { 'X-Botmux-Plugin-Id': opts.pluginId ?? 'open-lark' };
   const res = await loopbackHttpRequest({
     host: '127.0.0.1',
     port: opts.port,
@@ -25,6 +30,7 @@ async function bridgeJsonCall(opts: {
     headers: {
       Host: `127.0.0.1:${opts.port}`,
       ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+      ...pluginIdHeader,
       ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(opts.extraHeaders ?? {}),
     },
@@ -89,6 +95,28 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         body: { chatId: 'oc_1', scope: 'chat', text: 'hi' },
       });
       assert.equal(wrongTok.status, 401);
+
+      // Missing X-Botmux-Plugin-Id -> 401
+      const missingPluginId = await bridgeJsonCall({
+        port: svc.port,
+        method: 'GET',
+        path: '/botmux/im-user-bridge/status',
+        token: BRIDGE_TOKEN,
+        pluginId: null,
+      });
+      assert.equal(missingPluginId.status, 401);
+      assert.equal(missingPluginId.json.code, 'invalid_plugin_id');
+
+      // Mismatched X-Botmux-Plugin-Id -> 401
+      const wrongPluginId = await bridgeJsonCall({
+        port: svc.port,
+        method: 'GET',
+        path: '/botmux/im-user-bridge/status',
+        token: BRIDGE_TOKEN,
+        pluginId: 'wrong-plugin',
+      });
+      assert.equal(wrongPluginId.status, 401);
+      assert.equal(wrongPluginId.json.code, 'invalid_plugin_id');
 
       // Origin header -> 403
       const withOrigin = await bridgeJsonCall({

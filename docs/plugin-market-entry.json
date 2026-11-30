@@ -12,7 +12,7 @@
     "mcp"
   ],
   "compatibility": {
-    "botmux": ">=3.60.0"
+    "botmux": ">=3.59.40"
   },
   "official": true,
   "distribution": {

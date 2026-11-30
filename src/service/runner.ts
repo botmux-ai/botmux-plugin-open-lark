@@ -231,6 +231,7 @@ export async function startOpenLarkService(
         req,
         boundPort,
         expectedToken: imUserBridgeToken,
+        expectedPluginId: PLUGIN_ID,
       });
       if (!auth.ok) {
         sendJson(res, auth.status, { ok: false, code: auth.code, message: auth.message });
