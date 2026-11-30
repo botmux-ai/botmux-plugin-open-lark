@@ -1,0 +1,23 @@
+{
+  "id": "open-lark",
+  "package": "@botmux-ai/plugin-open-lark",
+  "displayName": "Open Lark",
+  "description": "Official lightweight IM User Bridge and MCP client connecting Botmux to your self-hosted Open Lark /agent/v1 service so authorized users can send Lark messages as themselves from Botmux Dashboard.",
+  "repo": "https://github.com/botmux-ai/botmux-plugin-open-lark",
+  "docs": "https://github.com/botmux-ai/botmux-plugin-open-lark#readme",
+  "categories": [
+    "bridge",
+    "communication",
+    "lark",
+    "mcp"
+  ],
+  "compatibility": {
+    "botmux": ">=3.60.0"
+  },
+  "official": true,
+  "distribution": {
+    "type": "github-release",
+    "repo": "botmux-ai/botmux-plugin-open-lark",
+    "assetPattern": "botmux-ai-plugin-open-lark-*.tgz"
+  }
+}

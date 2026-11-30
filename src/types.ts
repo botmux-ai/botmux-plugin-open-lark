@@ -1,0 +1,207 @@
+export const PLUGIN_ID = 'open-lark';
+export const PACKAGE_NAME = '@botmux-ai/plugin-open-lark';
+export const DEFAULT_OPEN_LARK_BASE_URL = 'http://127.0.0.1:8081';
+export const DEFAULT_SERVICE_PORT = 18950;
+
+export const IM_USER_BRIDGE_SCHEMA_VERSION = 1;
+export const IM_USER_BRIDGE_PLATFORMS = ['lark'] as const;
+export const IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as const;
+export const IM_USER_BRIDGE_ENDPOINTS = {
+  status: '/botmux/im-user-bridge/status',
+  send: '/botmux/im-user-bridge/send',
+  react: '/botmux/im-user-bridge/react',
+} as const;
+
+export const IM_USER_BRIDGE_TOKEN_ENV = 'BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN';
+export const PREREQUISITE_NOT_READY_NOTICE =
+  '本插件为轻量桥接客户端，仅限已部署并拥有 Open Lark 访问权限与 Token 的用户使用，不附带 Open Lark 服务端';
+
+export type ImUserBridgePlatform = (typeof IM_USER_BRIDGE_PLATFORMS)[number];
+export type ImUserBridgeCapability = (typeof IM_USER_BRIDGE_CAPABILITIES)[number];
+
+export interface OpenLarkServiceConfig {
+  port: number;
+}
+
+/**
+ * Non-secret configuration persisted in `$BOTMUX_PLUGIN_HOME/config.json` (mode 0600).
+ * The Agent Token is persisted separately in `$BOTMUX_PLUGIN_HOME/private/agent.token` (mode 0600).
+ */
+export interface PluginConfig {
+  schemaVersion: 1;
+  openLark: {
+    baseUrl: string;
+    accountIndex?: number;
+  };
+  service: OpenLarkServiceConfig;
+}
+
+export interface LoadedPluginSettings {
+  config: PluginConfig;
+  token: string | null;
+}
+
+export interface RedactedPluginConfig {
+  schemaVersion: 1;
+  openLark: {
+    baseUrl: string;
+    accountIndex?: number;
+    hasToken: boolean;
+    tokenHint: string | null;
+  };
+  service: OpenLarkServiceConfig;
+}
+
+export interface PluginConfigPatch {
+  openLark?: {
+    baseUrl?: string;
+    token?: string;
+    clearToken?: boolean;
+    accountIndex?: number | string | null;
+  };
+  service?: {
+    port?: number | string;
+  };
+}
+
+export type BridgeUnreadyReason = 'not_configured' | 'unreachable' | 'auth_expired';
+
+export interface BridgeUserInfo {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+}
+
+export interface ImUserBridgeStatusResponse {
+  ok: true;
+  platform: 'lark';
+  ready: boolean;
+  authenticated: boolean;
+  reason: BridgeUnreadyReason | null;
+  user: BridgeUserInfo | null;
+  capabilities: ImUserBridgeCapability[];
+  detail: string;
+}
+
+export interface MessageAnchor {
+  createTimeMs?: number | string;
+  timestampMs?: number | string;
+  createdAt?: string | number;
+  senderName?: string;
+  senderId?: string;
+  senderOpenId?: string;
+  textSnippet?: string;
+  text?: string;
+  openMessageId?: string;
+}
+
+export interface MentionBotConfig {
+  enabled?: boolean;
+  botName?: string;
+  botOpenId?: string;
+  botUserId?: string;
+  appId?: string;
+  botAppId?: string;
+  isDirectMessage?: boolean;
+}
+
+export interface ImUserBridgeSendRequest {
+  platform?: string;
+  sessionId?: string;
+  chatId: string;
+  chatType?: string;
+  scope: 'chat' | 'thread';
+  rootMessageId?: string;
+  rootMessageAnchor?: MessageAnchor;
+  replyToMessageId?: string;
+  replyToAnchor?: MessageAnchor;
+  text: string;
+  mentionBot?: MentionBotConfig;
+  clientRequestId?: string;
+}
+
+export interface ImUserBridgeSendResponse {
+  ok: true;
+  platform: 'lark';
+  messageId: string;
+  openMessageId?: string;
+  senderName?: string;
+  sentAt: number;
+  deduplicated?: boolean;
+}
+
+export interface ImUserBridgeReactRequest {
+  platform?: string;
+  sessionId?: string;
+  chatId?: string;
+  messageId: string;
+  messageAnchor?: MessageAnchor;
+  emoji?: string;
+  emojiType?: string;
+  reactionType?: string;
+  action?: 'add' | 'remove';
+}
+
+export interface ImUserBridgeReactResponse {
+  ok: true;
+  platform: 'lark';
+  messageId: string;
+  emoji: string;
+}
+
+export interface ImUserBridgeErrorResponse {
+  ok: false;
+  code: string;
+  message: string;
+}
+
+export interface OpenLarkMention {
+  userId: string;
+  name: string;
+}
+
+export interface OpenLarkMessageItem {
+  messageId: string;
+  openMessageId?: string;
+  createTimeMs?: number;
+  senderName?: string;
+  senderId?: string;
+  senderOpenId?: string;
+  text?: string;
+  position?: number;
+}
+
+export interface OpenLarkMemberItem {
+  userId: string;
+  openId?: string;
+  name: string;
+  userType?: string;
+  isBot?: boolean;
+}
+
+export interface OpenLarkConversationInfo {
+  feedId: string;
+  openChatId?: string;
+  chatType?: string;
+  isP2p?: boolean;
+  memberCount?: number;
+  name?: string;
+}
+
+export interface PrerequisiteCheckResult {
+  ready: boolean;
+  reason?: BridgeUnreadyReason | 'invalid_config';
+  message?: string;
+  baseUrl?: string;
+  user?: BridgeUserInfo | null;
+}
+
+export interface RuntimeServiceState {
+  schemaVersion: 1;
+  service: {
+    boundPort?: number;
+    pid?: number;
+    startedAt?: string;
+    lastHeartbeatAt?: string;
+  };
+}
