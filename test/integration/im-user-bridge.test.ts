@@ -159,7 +159,7 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
     const mock = new MockOpenLarkServer({
       validToken: AGENT_TOKEN,
       expectedAccountIndex: 2,
-      user: { id: '70011223344', name: 'Grace Hopper', avatarUrl: 'https://example.invalid/grace.png' },
+      user: { id: '70011223344', name: 'Integration User', avatarUrl: 'https://example.invalid/integration-user.png' },
     });
     const mockUrl = await mock.start();
 
@@ -237,8 +237,8 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
       assert.equal(s4.json.reason, null);
       assert.deepEqual(s4.json.user, {
         id: '70011223344',
-        name: 'Grace Hopper',
-        avatarUrl: 'https://example.invalid/grace.png',
+        name: 'Integration User',
+        avatarUrl: 'https://example.invalid/integration-user.png',
       });
       assert.deepEqual(s4.json.capabilities, ['status', 'send', 'react']);
       assert.equal(typeof s4.json.detail, 'string');

@@ -27,6 +27,7 @@ import { PersistentIdCache, RuntimeStateStore, makeCacheNamespaceKey } from '../
 import { BridgeProtocolError, ImUserBridgeEngine } from '../bridge/engine.ts';
 import {
   MAX_BRIDGE_BODY_BYTES,
+  MAX_BRIDGE_SEND_BODY_BYTES,
   MAX_CONTROL_BODY_BYTES,
   RequestBodyError,
   authorizeImUserBridgeRequest,
@@ -266,8 +267,8 @@ export async function startOpenLarkService(
           return;
         }
         const raw = await readRawBodyBounded(req, {
-          maxBytes: MAX_BRIDGE_BODY_BYTES,
-          timeoutMs: 10_000,
+          maxBytes: MAX_BRIDGE_SEND_BODY_BYTES,
+          timeoutMs: 30_000,
         });
         const body = parseJsonBody(raw) as unknown as ImUserBridgeSendRequest;
         const result = await engine.send(body);
@@ -375,7 +376,11 @@ export async function startOpenLarkService(
       if (err instanceof BridgeProtocolError) {
         sendJson(res, err.status, err.toResponse());
       } else if (err instanceof RequestBodyError) {
-        sendJson(res, err.status, { ok: false, code: 'bad_request', message: err.message });
+        sendJson(res, err.status, {
+          ok: false,
+          code: err.status === 413 ? 'payload_too_large' : err.status === 408 ? 'request_timeout' : 'bad_request',
+          message: err.message,
+        });
       } else {
         sendJson(res, 500, {
           ok: false,
@@ -389,7 +394,7 @@ export async function startOpenLarkService(
   });
 
   server.headersTimeout = 10_000;
-  server.requestTimeout = 25_000;
+  server.requestTimeout = 60_000;
   server.keepAliveTimeout = 5_000;
   server.maxHeadersCount = 64;
   server.maxConnections = 64;

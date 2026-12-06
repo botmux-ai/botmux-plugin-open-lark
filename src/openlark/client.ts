@@ -324,6 +324,95 @@ function extractMessageText(raw: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function parseOpenLarkMessageRecord(value: unknown): OpenLarkMessageItem | null {
+  const original = asRecord(value);
+  if (!original) return null;
+  const nested = asRecord(original.message);
+  const rec = nested ? { ...original, ...nested } : original;
+  const messageId = pickNumericId(rec.messageId, rec.message_id, rec.id);
+  if (!messageId) return null;
+  const senderObj = asRecord(rec.sender) ?? asRecord(rec.author) ?? asRecord(rec.from);
+  const openMessageId = pickString(rec.openMessageId, rec.open_message_id);
+  const feedId = pickNumericId(rec.feedId, rec.feed_id, rec.conversationId, rec.conversation_id);
+  const createTimeMs = normalizeTimestampMs(
+    rec.createTimeMs ??
+      rec.create_time_ms ??
+      rec.createTime ??
+      rec.create_time ??
+      rec.timestampMs ??
+      rec.timestamp ??
+      rec.createdAt ??
+      rec.created_at,
+  );
+  const senderName = pickString(
+    rec.senderName,
+    rec.sender_name,
+    senderObj?.name,
+    senderObj?.displayName,
+    senderObj?.display_name,
+  );
+  const senderId = pickString(
+    rec.senderId,
+    rec.sender_id,
+    senderObj?.userId,
+    senderObj?.user_id,
+    senderObj?.id,
+  );
+  const senderOpenId = pickString(
+    rec.senderOpenId,
+    rec.sender_open_id,
+    senderObj?.openId,
+    senderObj?.open_id,
+  );
+  const text = extractMessageText(rec);
+  const rawPosition = rec.position;
+  const position =
+    typeof rawPosition === 'number' && Number.isFinite(rawPosition)
+      ? rawPosition
+      : typeof rawPosition === 'string' && /^\d+$/.test(rawPosition)
+        ? Number(rawPosition)
+        : undefined;
+  return {
+    messageId,
+    ...(feedId ? { feedId } : {}),
+    ...(openMessageId ? { openMessageId } : {}),
+    ...(createTimeMs !== undefined ? { createTimeMs } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(senderId ? { senderId } : {}),
+    ...(senderOpenId ? { senderOpenId } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(position !== undefined ? { position } : {}),
+  };
+}
+
+export function parseOpenLarkMessage(value: unknown): OpenLarkMessageItem | null {
+  return parseOpenLarkMessageRecord(unwrapData(value));
+}
+
+export function parseOpenLarkMessageList(value: unknown): OpenLarkMessageItem[] {
+  if (Array.isArray(value)) {
+    return value.map(parseOpenLarkMessageRecord).filter((m): m is OpenLarkMessageItem => m !== null);
+  }
+  const unwrapped = unwrapData(value);
+  const page = asRecord(unwrapped.page);
+  const candidates = [
+    unwrapped.messages,
+    unwrapped.items,
+    unwrapped.results,
+    unwrapped.hits,
+    unwrapped.data,
+    page?.messages,
+    page?.items,
+    page?.results,
+  ];
+  const rawList = candidates.find(Array.isArray);
+  if (!Array.isArray(rawList)) {
+    const single = parseOpenLarkMessageRecord(unwrapped);
+    return single ? [single] : [];
+  }
+  return rawList.map(parseOpenLarkMessageRecord).filter((m): m is OpenLarkMessageItem => m !== null);
+}
+
 export interface OpenLarkClientOptions {
   baseUrl: string;
   token: string;
@@ -336,6 +425,8 @@ export interface ListMessagesResult {
   hasMore: boolean;
   nextCursor?: string;
   before?: string;
+  beforePosition?: string;
+  minPosition?: string;
 }
 
 export interface ListMembersResult {
@@ -349,6 +440,22 @@ export interface SendMessageResult {
   openMessageId?: string;
   senderName?: string;
   sentAt: number;
+}
+
+export interface OpenLarkImageReference {
+  id: string;
+  key: string;
+  name: string;
+  width?: number;
+  height?: number;
+}
+
+export interface OpenLarkRichMessagePayload {
+  text: string;
+  mentions: OpenLarkMention[];
+  editorType: 'rich';
+  clientId: string;
+  images?: OpenLarkImageReference[];
 }
 
 /**
@@ -396,11 +503,17 @@ export class OpenLarkClient {
   }): Promise<{ status: number; json: unknown }> {
     const url = this.buildUrl(opts.path, opts.query);
     const bodyBuf =
-      opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), 'utf8') : undefined;
+      opts.body === undefined
+        ? undefined
+        : Buffer.isBuffer(opts.body)
+          ? opts.body
+          : Buffer.from(JSON.stringify(opts.body), 'utf8');
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token}`,
       Accept: 'application/json',
-      ...(bodyBuf !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(bodyBuf !== undefined
+        ? { 'Content-Type': Buffer.isBuffer(opts.body) ? 'application/octet-stream' : 'application/json' }
+        : {}),
       ...(this.accountIndex !== undefined
         ? { 'X-Open-Lark-Account': String(this.accountIndex) }
         : {}),
@@ -450,6 +563,33 @@ export class OpenLarkClient {
     }
 
     return { status: res.status, json: parsed };
+  }
+
+  async apiGet(opts: {
+    path: string;
+    query?: Record<string, string | number | undefined>;
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+  }): Promise<unknown> {
+    if (!opts.path.startsWith('/agent/v1/')) {
+      throw new Error('Open Lark API path must be under /agent/v1/.');
+    }
+    const { json } = await this.requestJson({ method: 'GET', ...opts });
+    return json;
+  }
+
+  async apiPost(opts: {
+    path: string;
+    query?: Record<string, string | number | undefined>;
+    body?: unknown;
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+  }): Promise<unknown> {
+    if (!opts.path.startsWith('/agent/v1/')) {
+      throw new Error('Open Lark API path must be under /agent/v1/.');
+    }
+    const { json } = await this.requestJson({ method: 'POST', ...opts });
+    return json;
   }
 
   async getCapabilities(opts?: { timeoutMs?: number }): Promise<Record<string, unknown>> {
@@ -606,13 +746,16 @@ export class OpenLarkClient {
       limit?: number;
       cursor?: string;
       before?: string;
+      beforePosition?: string;
       timeoutMs?: number;
     },
   ): Promise<ListMessagesResult> {
     const query: Record<string, string | number | undefined> = {
       limit: opts?.limit ?? 100,
     };
-    if (opts?.cursor) {
+    if (opts?.beforePosition) {
+      query.beforePosition = opts.beforePosition;
+    } else if (opts?.cursor) {
       query.cursor = opts.cursor;
     } else if (opts?.before) {
       query.before = opts.before;
@@ -638,63 +781,10 @@ export class OpenLarkClient {
             ? unwrapped.data
             : [];
 
-    const messages: OpenLarkMessageItem[] = [];
-    for (const item of rawList) {
-      const rec = asRecord(item);
-      if (!rec) continue;
-      const messageId = pickNumericId(rec.messageId, rec.message_id, rec.id);
-      if (!messageId) continue;
-      const senderObj = asRecord(rec.sender) ?? asRecord(rec.author) ?? asRecord(rec.from);
-      const openMessageId = pickString(rec.openMessageId, rec.open_message_id);
-      const createTimeMs = normalizeTimestampMs(
-        rec.createTimeMs ??
-          rec.create_time_ms ??
-          rec.createTime ??
-          rec.create_time ??
-          rec.timestampMs ??
-          rec.timestamp ??
-          rec.createdAt ??
-          rec.created_at,
-      );
-      const senderName = pickString(
-        rec.senderName,
-        rec.sender_name,
-        senderObj?.name,
-        senderObj?.displayName,
-        senderObj?.display_name,
-      );
-      const senderId = pickString(
-        rec.senderId,
-        rec.sender_id,
-        senderObj?.userId,
-        senderObj?.user_id,
-        senderObj?.id,
-      );
-      const senderOpenId = pickString(
-        rec.senderOpenId,
-        rec.sender_open_id,
-        senderObj?.openId,
-        senderObj?.open_id,
-      );
-      const text = extractMessageText(rec);
-      const position =
-        typeof rec.position === 'number'
-          ? rec.position
-          : typeof rec.position === 'string' && /^\d+$/.test(rec.position)
-            ? Number(rec.position)
-            : undefined;
-
-      messages.push({
-        messageId,
-        ...(openMessageId ? { openMessageId } : {}),
-        ...(createTimeMs !== undefined ? { createTimeMs } : {}),
-        ...(senderName ? { senderName } : {}),
-        ...(senderId ? { senderId } : {}),
-        ...(senderOpenId ? { senderOpenId } : {}),
-        ...(text !== undefined ? { text } : {}),
-        ...(position !== undefined ? { position } : {}),
-      });
-    }
+    const messages = parseOpenLarkMessageList(rawList).map(message => ({
+      ...message,
+      feedId: message.feedId ?? feedId,
+    }));
 
     const nextCursor = pickString(
       unwrapped.prevCursor,
@@ -703,25 +793,111 @@ export class OpenLarkClient {
       unwrapped.next_cursor,
       unwrapped.cursor,
     );
-    const before = pickString(
-      unwrapped.before,
-      unwrapped.beforeId,
-      unwrapped.before_id,
-      unwrapped.beforePosition,
-      unwrapped.before_position,
+    const before = pickString(unwrapped.before, unwrapped.beforeId, unwrapped.before_id);
+    const minPosition = pickString(unwrapped.minPosition, unwrapped.min_position);
+    const nextOlderCursor = pickString(
+      unwrapped.nextOlderCursor,
+      unwrapped.next_older_cursor,
     );
+    const hasOlder = unwrapped.hasOlder === true || unwrapped.has_older === true;
+    const beforePosition = nextOlderCursor ?? (hasOlder ? minPosition : undefined);
     const hasMore =
       unwrapped.hasMore === true ||
       unwrapped.has_more === true ||
+      hasOlder ||
       Boolean(nextCursor) ||
-      Boolean(before);
+      Boolean(before) ||
+      Boolean(beforePosition);
 
     return {
       messages,
       hasMore,
       ...(nextCursor ? { nextCursor } : {}),
       ...(before ? { before } : {}),
+      ...(beforePosition ? { beforePosition } : {}),
+      ...(minPosition ? { minPosition } : {}),
     };
+  }
+
+  /** Read-only indexed message search. This endpoint uses POST for query parameters only. */
+  async searchMessagesPage(
+    feedId: string,
+    opts: {
+      query: string;
+      startTime?: number;
+      endTime?: number;
+      allHistory?: boolean;
+      limit?: number;
+      timeoutMs?: number;
+    },
+  ): Promise<OpenLarkMessageItem[]> {
+    const { json } = await this.requestJson({
+      method: 'POST',
+      path: '/agent/v1/search/page',
+      body: {
+        tab: 'messages',
+        feedId,
+        query: opts.query,
+        ...(opts.startTime !== undefined ? { startTime: opts.startTime } : {}),
+        ...(opts.endTime !== undefined ? { endTime: opts.endTime } : {}),
+        allHistory: opts.allHistory ?? true,
+        limit: opts.limit ?? 50,
+      },
+      timeoutMs: opts.timeoutMs ?? 5_000,
+    });
+    return parseOpenLarkMessageList(json).map(message => ({
+      ...message,
+      feedId: message.feedId ?? feedId,
+    }));
+  }
+
+  /** Strictly read-only in-conversation text search. */
+  async searchInChat(
+    feedId: string,
+    query: string,
+    opts?: { limit?: number; timeoutMs?: number },
+  ): Promise<OpenLarkMessageItem[]> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: '/agent/v1/search/in-chat',
+      query: { feedId, q: query, limit: opts?.limit ?? 30 },
+      timeoutMs: opts?.timeoutMs ?? 5_000,
+    });
+    return parseOpenLarkMessageList(json).map(message => ({
+      ...message,
+      feedId: message.feedId ?? feedId,
+    }));
+  }
+
+  /** Strictly read-only stored-message text search. */
+  async searchStored(
+    feedId: string,
+    query: string,
+    opts?: { limit?: number; timeoutMs?: number },
+  ): Promise<OpenLarkMessageItem[]> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: '/agent/v1/search/stored',
+      query: { feedId, q: query, limit: opts?.limit ?? 50 },
+      timeoutMs: opts?.timeoutMs ?? 5_000,
+    });
+    return parseOpenLarkMessageList(json).map(message => ({
+      ...message,
+      feedId: message.feedId ?? feedId,
+    }));
+  }
+
+  /** Read-only detail lookup used to hydrate a small number of search candidates. */
+  async getMessageForResolution(
+    messageId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<OpenLarkMessageItem | null> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: `/agent/v1/messages/${encodeURIComponent(messageId)}`,
+      timeoutMs: opts?.timeoutMs ?? 2_000,
+    });
+    return parseOpenLarkMessage(json);
   }
 
   async listMembers(
@@ -788,12 +964,7 @@ export class OpenLarkClient {
 
   async sendChatMessage(
     feedId: string,
-    payload: {
-      text: string;
-      mentions: OpenLarkMention[];
-      editorType: 'rich';
-      replyToMessageId?: string;
-    },
+    payload: OpenLarkRichMessagePayload,
     opts?: { timeoutMs?: number },
   ): Promise<SendMessageResult> {
     const { json } = await this.requestJson({
@@ -803,35 +974,103 @@ export class OpenLarkClient {
         text: payload.text,
         mentions: payload.mentions,
         editorType: payload.editorType,
-        ...(payload.replyToMessageId ? { replyToMessageId: payload.replyToMessageId } : {}),
+        clientId: payload.clientId,
+        ...(payload.images?.length ? { images: payload.images } : {}),
       },
-      timeoutMs: opts?.timeoutMs ?? 12_000,
+      timeoutMs: opts?.timeoutMs ?? 20_000,
     });
     return this.parseSendResult(json);
   }
 
-  async sendThreadReply(
-    rootMessageId: string,
-    payload: {
-      replyMode: 'thread';
-      text: string;
-      mentions: OpenLarkMention[];
-      editorType: 'rich';
-      replyToMessageId?: string;
-    },
+  async sendMessageReply(
+    targetMessageId: string,
+    payload: OpenLarkRichMessagePayload & { replyMode: 'direct' | 'thread' },
     opts?: { timeoutMs?: number },
   ): Promise<SendMessageResult> {
     const { json } = await this.requestJson({
       method: 'POST',
-      path: `/agent/v1/messages/${encodeURIComponent(rootMessageId)}/replies`,
+      path: `/agent/v1/messages/${encodeURIComponent(targetMessageId)}/replies`,
       body: {
         replyMode: payload.replyMode,
         text: payload.text,
         mentions: payload.mentions,
         editorType: payload.editorType,
-        ...(payload.replyToMessageId ? { replyToMessageId: payload.replyToMessageId } : {}),
+        clientId: payload.clientId,
+        ...(payload.images?.length ? { images: payload.images } : {}),
       },
-      timeoutMs: opts?.timeoutMs ?? 12_000,
+      timeoutMs: opts?.timeoutMs ?? 20_000,
+    });
+    return this.parseSendResult(json);
+  }
+
+  async uploadImage(
+    payload: { clientId: string; data: string; mimeType: string; name: string },
+    opts?: { timeoutMs?: number },
+  ): Promise<string> {
+    const { json } = await this.requestJson({
+      method: 'POST',
+      path: '/agent/v1/image-uploads',
+      body: payload,
+      timeoutMs: opts?.timeoutMs ?? 30_000,
+    });
+    const unwrapped = unwrapData(json);
+    const image = asRecord(unwrapped.image);
+    const key = pickString(unwrapped.key, unwrapped.imageKey, unwrapped.image_key, image?.key);
+    if (!key) {
+      throw new OpenLarkHttpError(
+        502,
+        'invalid_image_upload_response',
+        'Open Lark image upload response did not include a key.',
+      );
+    }
+    return key;
+  }
+
+  async sendConversationImage(
+    feedId: string,
+    payload: {
+      data: string;
+      mimeType: string;
+      name: string;
+      clientId: string;
+      replyTo?: string;
+      replyMode?: 'direct' | 'thread';
+    },
+    opts?: { timeoutMs?: number },
+  ): Promise<SendMessageResult> {
+    const { json } = await this.requestJson({
+      method: 'POST',
+      path: `/agent/v1/conversations/${encodeURIComponent(feedId)}/images`,
+      body: payload,
+      timeoutMs: opts?.timeoutMs ?? 30_000,
+    });
+    return this.parseSendResult(json);
+  }
+
+  async sendConversationFile(
+    feedId: string,
+    payload: {
+      clientId: string;
+      name: string;
+      mimeType: string;
+      bytes: Buffer;
+      replyTo?: string;
+      threadRootId?: string;
+    },
+    opts?: { timeoutMs?: number },
+  ): Promise<SendMessageResult> {
+    const { json } = await this.requestJson({
+      method: 'POST',
+      path: `/agent/v1/conversations/${encodeURIComponent(feedId)}/files`,
+      query: {
+        clientId: payload.clientId,
+        name: payload.name,
+        mime: payload.mimeType,
+        replyTo: payload.replyTo,
+        threadRootId: payload.threadRootId,
+      },
+      body: payload.bytes,
+      timeoutMs: opts?.timeoutMs ?? 45_000,
     });
     return this.parseSendResult(json);
   }
