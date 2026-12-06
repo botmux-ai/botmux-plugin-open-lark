@@ -39,6 +39,16 @@ const ANCHOR_SCHEMA: JsonObject = {
   additionalProperties: false,
 };
 
+const MAIL_RECIPIENT_ITEM_SCHEMA: JsonObject = {
+  type: 'object',
+  properties: {
+    address: { type: 'string', format: 'email', maxLength: 320 },
+    name: { type: 'string', maxLength: 200 },
+  },
+  required: ['address'],
+  additionalProperties: false,
+};
+
 const MESSAGE_RESOLUTION_PROPERTIES: JsonObject = {
   messageId: {
     type: 'string',
@@ -206,6 +216,103 @@ function stringArray(args: JsonObject, key: string, opts?: { required?: boolean;
   });
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATE_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+$/;
+
+function requiredIsoTime(args: JsonObject, key: string, opts?: { allowDate?: boolean }): string {
+  const value = requiredString(args, key, { maxLength: 64 });
+  if (
+    !(ISO_DATE_TIME_RE.test(value) || (opts?.allowDate && ISO_DATE_RE.test(value))) ||
+    !Number.isFinite(Date.parse(value))
+  ) {
+    throw new BridgeProtocolError(
+      400,
+      'invalid_tool_arguments',
+      `${key} must be an ISO ${opts?.allowDate ? 'date or ' : ''}datetime with a timezone.`,
+    );
+  }
+  return value;
+}
+
+function optionalIsoTime(args: JsonObject, key: string, opts?: { allowDate?: boolean }): string | undefined {
+  return args[key] === undefined ? undefined : requiredIsoTime(args, key, opts);
+}
+
+function isoRange(
+  args: JsonObject,
+  startKey: string,
+  endKey: string,
+  opts?: { required?: boolean; maxDays?: number; allowDate?: boolean },
+): { start?: string; end?: string } {
+  if (args[startKey] === undefined && args[endKey] === undefined && !opts?.required) return {};
+  const allowDate = opts?.allowDate !== false;
+  const start = requiredIsoTime(args, startKey, { allowDate });
+  const end = requiredIsoTime(args, endKey, { allowDate });
+  const durationMs = Date.parse(end) - Date.parse(start);
+  if (
+    durationMs <= 0 ||
+    (opts?.maxDays !== undefined && durationMs > opts.maxDays * 86_400_000)
+  ) {
+    throw new BridgeProtocolError(
+      400,
+      'invalid_tool_arguments',
+      `${endKey} must be after ${startKey}${opts?.maxDays ? ` and within ${opts.maxDays} days` : ''}.`,
+    );
+  }
+  return { start, end };
+}
+
+function numericIdArray(
+  args: JsonObject,
+  key: string,
+  opts?: { required?: boolean; maxItems?: number },
+): string[] | undefined {
+  const values = stringArray(args, key, opts);
+  if (values?.some(value => !/^\d+$/.test(value))) {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} must contain numeric IDs.`);
+  }
+  return values;
+}
+
+function emailArray(args: JsonObject, key: string): string[] | undefined {
+  const values = stringArray(args, key);
+  if (values?.some(value => value.length > 320 || !EMAIL_RE.test(value))) {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} contains an invalid email address.`);
+  }
+  return values;
+}
+
+function mailRecipients(
+  args: JsonObject,
+  key: string,
+  opts?: { required?: boolean },
+): Array<{ address: string; name?: string }> | undefined {
+  const raw = args[key];
+  if (raw === undefined) {
+    if (opts?.required) {
+      throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} is required.`);
+    }
+    return undefined;
+  }
+  if (!Array.isArray(raw) || raw.length > 50 || (opts?.required && raw.length === 0)) {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} must be a bounded recipient array.`);
+  }
+  return raw.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} recipients must be objects.`);
+    }
+    const recipient = item as JsonObject;
+    const address = requiredString(recipient, 'address', { maxLength: 320, rejectControls: true });
+    const name = optionalString(recipient, 'name', { maxLength: 200, rejectControls: true });
+    if (!EMAIL_RE.test(address)) {
+      throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} contains an invalid address.`);
+    }
+    return { address, ...(name ? { name } : {}) };
+  });
+}
+
 function anchorFrom(args: JsonObject): MessageAnchor | undefined {
   const raw = args.messageAnchor;
   if (raw === undefined) return undefined;
@@ -235,18 +342,18 @@ async function optionalFeedId(context: AdditionalMcpToolContext): Promise<string
   return chatId ? (await context.engine.resolveConversation(chatId)).feedId : undefined;
 }
 
-function documentLocator(args: JsonObject): { url?: string; token?: string; type?: string } {
-  const url = optionalString(args, 'url', { maxLength: 8_192 });
-  const token = optionalString(args, 'token', { maxLength: 512 });
-  const type = optionalString(args, 'documentType', { maxLength: 64 });
-  if (Boolean(url) === Boolean(token)) {
-    throw new BridgeProtocolError(
-      400,
-      'invalid_tool_arguments',
-      'Provide exactly one of url or token.',
-    );
+function requiredDocumentUrl(args: JsonObject): string {
+  const url = requiredString(args, 'url', { maxLength: 8_192 });
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'url must be a valid document URL.');
   }
-  return { ...(url ? { url } : {}), ...(token ? { token } : {}), ...(type ? { type } : {}) };
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'Document URL must use HTTP or HTTPS.');
+  }
+  return url;
 }
 
 function apiPath(prefix: string, id: string): string {
@@ -405,15 +512,11 @@ const tools: AdditionalMcpTool[] = [
   ),
   readTool(
     'open_lark_read_document',
-    'Read document, wiki, sheet, or bitable content by exactly one URL or token.',
-    objectSchema({
-      url: { type: 'string' },
-      token: { type: 'string' },
-      documentType: { type: 'string', description: 'Optional Open Lark document type hint.' },
-    }),
+    'Read document, wiki, sheet, or bitable content by its document URL.',
+    objectSchema({ url: { type: 'string', format: 'uri' } }, ['url']),
     async ({ client, args }) => client.apiGet({
       path: '/agent/v1/documents/read',
-      query: documentLocator(args),
+      query: { url: requiredDocumentUrl(args) },
     }),
   ),
   readTool(
@@ -430,17 +533,12 @@ const tools: AdditionalMcpTool[] = [
   ),
   readTool(
     'open_lark_list_document_comments',
-    'List comments for a document identified by exactly one URL or token.',
-    objectSchema({
-      url: { type: 'string' },
-      token: { type: 'string' },
-      documentType: { type: 'string' },
-      ...CURSOR_PROPERTIES,
-    }),
+    'List comments for a document identified by URL.',
+    objectSchema({ url: { type: 'string', format: 'uri' }, ...CURSOR_PROPERTIES }, ['url']),
     async ({ client, args }) => client.apiGet({
       path: '/agent/v1/documents/comments',
       query: {
-        ...documentLocator(args),
+        url: requiredDocumentUrl(args),
         limit: optionalInteger(args, 'limit', 1, 100, 20),
         cursor: optionalString(args, 'cursor'),
       },
@@ -448,21 +546,17 @@ const tools: AdditionalMcpTool[] = [
   ),
   writeTool(
     'open_lark_add_document_comment',
-    'Add a text comment to a document.',
+    'Add a text comment to a document URL.',
     {
-      url: { type: 'string' },
-      token: { type: 'string' },
-      documentType: { type: 'string' },
-      text: { type: 'string', minLength: 1, maxLength: 20000 },
-      parentId: { type: 'string', description: 'Optional parent comment/thread identifier.' },
+      url: { type: 'string', format: 'uri' },
+      content: { type: 'string', minLength: 1, maxLength: 20000 },
     },
-    ['text'],
+    ['url', 'content'],
     async ({ client, args }) => client.apiPost({
       path: '/agent/v1/documents/comments',
       body: {
-        ...documentLocator(args),
-        text: requiredString(args, 'text', { maxLength: 20_000 }),
-        parentId: optionalString(args, 'parentId'),
+        url: requiredDocumentUrl(args),
+        content: requiredString(args, 'content', { maxLength: 20_000 }),
       },
     }),
   ),
@@ -480,33 +574,29 @@ const tools: AdditionalMcpTool[] = [
   ),
   readTool(
     'open_lark_get_calendar_week',
-    'Read one calendar week, optionally selecting a date and calendar.',
-    objectSchema({ date: { type: ['number', 'string'] }, calendarId: { type: 'string' } }),
+    'Read an account-scoped calendar range using an explicit ISO start/end of at most 62 days.',
+    objectSchema({
+      start: { type: 'string', description: 'ISO date or timezone-qualified datetime.' },
+      end: { type: 'string', description: 'ISO date or timezone-qualified datetime.' },
+    }, ['start', 'end']),
     async ({ client, args }) => client.apiGet({
       path: '/agent/v1/calendar/week',
-      query: {
-        date: optionalTime(args, 'date'),
-        calendarId: optionalString(args, 'calendarId'),
-      },
+      query: isoRange(args, 'start', 'end', { required: true, maxDays: 62 }),
     }),
   ),
   readTool(
     'open_lark_search_calendar',
-    'Search calendar events by text and optional bounded time window.',
+    'Search calendar events with q (1..200 chars) and an optional ISO start/end window.',
     objectSchema({
-      query: { type: 'string', minLength: 1 },
-      startTime: { type: ['number', 'string'] },
-      endTime: { type: ['number', 'string'] },
-      ...CURSOR_PROPERTIES,
+      query: { type: 'string', minLength: 1, maxLength: 200 },
+      start: { type: 'string' },
+      end: { type: 'string' },
     }, ['query']),
     async ({ client, args }) => client.apiGet({
       path: '/agent/v1/calendar/search',
       query: {
-        q: requiredString(args, 'query', { maxLength: 2_048 }),
-        startTime: optionalTime(args, 'startTime'),
-        endTime: optionalTime(args, 'endTime'),
-        limit: optionalInteger(args, 'limit', 1, 100, 20),
-        cursor: optionalString(args, 'cursor'),
+        q: requiredString(args, 'query', { maxLength: 200 }),
+        ...isoRange(args, 'start', 'end'),
       },
     }),
   ),
@@ -521,61 +611,56 @@ const tools: AdditionalMcpTool[] = [
   ),
   readTool(
     'open_lark_get_free_busy',
-    'Read free/busy intervals for a required time window and optional calendar/user IDs.',
+    'Read free/busy for 1..20 numeric user IDs over a required ISO window of at most 14 days.',
     objectSchema({
-      startTime: { type: ['number', 'string'] },
-      endTime: { type: ['number', 'string'] },
-      calendarIds: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-      userIds: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-    }, ['startTime', 'endTime']),
-    async ({ client, args }) => {
-      const startTime = optionalTime(args, 'startTime');
-      const endTime = optionalTime(args, 'endTime');
-      if (startTime === undefined || endTime === undefined) {
-        throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'startTime and endTime are required.');
-      }
-      return client.apiGet({
-        path: '/agent/v1/calendar/free-busy',
-        query: {
-          startTime,
-          endTime,
-          calendarIds: stringArray(args, 'calendarIds')?.join(','),
-          userIds: stringArray(args, 'userIds')?.join(','),
-        },
-      });
-    },
+      start: { type: 'string' },
+      end: { type: 'string' },
+      userIds: {
+        type: 'array',
+        items: { type: 'string', pattern: '^\\d+$' },
+        minItems: 1,
+        maxItems: 20,
+      },
+    }, ['start', 'end', 'userIds']),
+    async ({ client, args }) => client.apiGet({
+      path: '/agent/v1/calendar/free-busy',
+      query: {
+        ...isoRange(args, 'start', 'end', { required: true, maxDays: 14 }),
+        userIds: numericIdArray(args, 'userIds', { required: true, maxItems: 20 })?.join(','),
+      },
+    }),
   ),
   writeTool(
     'open_lark_create_calendar_event',
-    'Create one calendar event.',
+    'Create one calendar event using the exact Open Lark calendar event contract.',
     {
-      title: { type: 'string', minLength: 1, maxLength: 1000 },
-      startTime: { type: ['number', 'string'] },
-      endTime: { type: ['number', 'string'] },
-      calendarId: { type: 'string' },
-      description: { type: 'string', maxLength: 100000 },
-      location: { type: 'string', maxLength: 2000 },
-      attendees: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-      timezone: { type: 'string' },
+      calendarId: { type: 'string', minLength: 1 },
+      title: { type: 'string', minLength: 1, maxLength: 500 },
+      startAt: { type: 'string', description: 'ISO datetime with timezone.' },
+      endAt: { type: 'string', description: 'ISO datetime with timezone.' },
+      description: { type: 'string', maxLength: 4000 },
+      location: { type: 'string', maxLength: 500 },
+      attendeeUserIds: {
+        type: 'array',
+        items: { type: 'string', pattern: '^\\d+$' },
+        maxItems: 50,
+      },
+      attendeeEmails: { type: 'array', items: { type: 'string', format: 'email' }, maxItems: 50 },
     },
-    ['title', 'startTime', 'endTime'],
+    ['calendarId', 'title', 'startAt', 'endAt'],
     async ({ client, args }) => {
-      const startTime = optionalTime(args, 'startTime');
-      const endTime = optionalTime(args, 'endTime');
-      if (startTime === undefined || endTime === undefined) {
-        throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'startTime and endTime are required.');
-      }
+      const range = isoRange(args, 'startAt', 'endAt', { required: true, allowDate: false });
       return client.apiPost({
         path: '/agent/v1/calendar/events',
         body: {
-          title: requiredString(args, 'title', { maxLength: 1_000 }),
-          startTime,
-          endTime,
-          calendarId: optionalString(args, 'calendarId'),
-          description: optionalString(args, 'description', { allowEmpty: true, maxLength: 100_000 }),
-          location: optionalString(args, 'location', { maxLength: 2_000 }),
-          attendees: stringArray(args, 'attendees'),
-          timezone: optionalString(args, 'timezone'),
+          calendarId: requiredString(args, 'calendarId'),
+          title: requiredString(args, 'title', { maxLength: 500 }),
+          startAt: range.start,
+          endAt: range.end,
+          description: optionalString(args, 'description', { allowEmpty: true, maxLength: 4_000 }),
+          location: optionalString(args, 'location', { maxLength: 500 }),
+          attendeeUserIds: numericIdArray(args, 'attendeeUserIds'),
+          attendeeEmails: emailArray(args, 'attendeeEmails'),
         },
       });
     },
@@ -623,11 +708,24 @@ const tools: AdditionalMcpTool[] = [
   ),
   writeTool(
     'open_lark_create_mail_draft',
-    'Create a mail draft only; this tool has no send or external-delivery capability.',
+    'Create a mail draft only; recipients are {address, name?} objects and this tool cannot deliver mail.',
     {
-      to: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 50 },
-      cc: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-      bcc: { type: 'array', items: { type: 'string' }, maxItems: 50 },
+      to: {
+        type: 'array',
+        items: MAIL_RECIPIENT_ITEM_SCHEMA,
+        minItems: 1,
+        maxItems: 50,
+      },
+      cc: {
+        type: 'array',
+        items: MAIL_RECIPIENT_ITEM_SCHEMA,
+        maxItems: 50,
+      },
+      bcc: {
+        type: 'array',
+        items: MAIL_RECIPIENT_ITEM_SCHEMA,
+        maxItems: 50,
+      },
       subject: { type: 'string', maxLength: 998 },
       text: { type: 'string', maxLength: 262144 },
       html: { type: 'string', maxLength: 262144 },
@@ -637,9 +735,9 @@ const tools: AdditionalMcpTool[] = [
     async ({ client, args }) => client.apiPost({
       path: '/agent/v1/mail/drafts',
       body: {
-        to: stringArray(args, 'to', { required: true }),
-        cc: stringArray(args, 'cc'),
-        bcc: stringArray(args, 'bcc'),
+        to: mailRecipients(args, 'to', { required: true }),
+        cc: mailRecipients(args, 'cc'),
+        bcc: mailRecipients(args, 'bcc'),
         subject: requiredString(args, 'subject', {
           allowEmpty: true,
           maxLength: 998,
@@ -653,17 +751,11 @@ const tools: AdditionalMcpTool[] = [
   ),
   readTool(
     'open_lark_list_todos',
-    'List Open Lark todos without changing completion state.',
-    objectSchema({ ...CURSOR_PROPERTIES, completed: { type: 'boolean' } }),
+    'List Open Lark todos with the count query used by the service.',
+    objectSchema({ count: { type: 'integer', minimum: 1, maximum: 100, default: 20 } }),
     async ({ client, args }) => client.apiGet({
       path: '/agent/v1/todos',
-      query: {
-        limit: optionalInteger(args, 'limit', 1, 100, 20),
-        cursor: optionalString(args, 'cursor'),
-        completed: optionalBoolean(args, 'completed') === undefined
-          ? undefined
-          : String(optionalBoolean(args, 'completed')),
-      },
+      query: { count: optionalInteger(args, 'count', 1, 100, 20) },
     }),
   ),
   readTool(
@@ -691,31 +783,45 @@ const tools: AdditionalMcpTool[] = [
     'open_lark_create_todo',
     'Create a todo through the Open Lark compose route.',
     {
-      title: { type: 'string', minLength: 1, maxLength: 2000 },
-      description: { type: 'string', maxLength: 100000 },
-      dueTime: { type: ['number', 'string'] },
-      memberIds: { type: 'array', items: { type: 'string' }, maxItems: 50 },
+      summary: { type: 'string', minLength: 1, maxLength: 2000 },
+      description: { type: 'string', maxLength: 10000 },
+      dueAt: { type: 'string', description: 'ISO datetime with timezone offset.' },
+      assigneeIds: {
+        type: 'array',
+        items: { type: 'string', pattern: '^\\d+$' },
+        maxItems: 50,
+      },
     },
-    ['title'],
+    ['summary'],
     async ({ client, args }) => client.apiPost({
       path: '/agent/v1/todos/compose',
       body: {
-        title: requiredString(args, 'title', { maxLength: 2_000 }),
-        description: optionalString(args, 'description', { allowEmpty: true, maxLength: 100_000 }),
-        dueTime: optionalTime(args, 'dueTime'),
-        memberIds: stringArray(args, 'memberIds'),
+        summary: requiredString(args, 'summary', { maxLength: 2_000 }),
+        description: optionalString(args, 'description', { allowEmpty: true, maxLength: 10_000 }),
+        dueAt: optionalIsoTime(args, 'dueAt'),
+        assigneeIds: numericIdArray(args, 'assigneeIds'),
       },
     }),
   ),
   writeTool(
     'open_lark_complete_todo',
-    'Mark one todo complete by GUID.',
-    { guid: { type: 'string', minLength: 1 } },
+    'Mark one todo complete by GUID with explicit completed and scope fields.',
+    {
+      guid: { type: 'string', minLength: 1 },
+      completed: { type: 'boolean', default: true },
+      scope: { type: 'string', enum: ['all', 'self', 'assignee'], default: 'all' },
+    },
     ['guid'],
-    async ({ client, args }) => client.apiPost({
-      path: `${apiPath('/agent/v1/todos/', requiredString(args, 'guid'))}/complete`,
-      body: {},
-    }),
+    async ({ client, args }) => {
+      const scope = optionalString(args, 'scope') ?? 'all';
+      if (scope !== 'all' && scope !== 'self' && scope !== 'assignee') {
+        throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'scope must be all, self, or assignee.');
+      }
+      return client.apiPost({
+        path: `${apiPath('/agent/v1/todos/', requiredString(args, 'guid'))}/complete`,
+        body: { completed: optionalBoolean(args, 'completed') ?? true, scope },
+      });
+    },
   ),
 ];
 

@@ -303,6 +303,17 @@ function extractMessageText(raw: Record<string, unknown>): string | undefined {
   );
   if (direct) return direct;
 
+  if (Array.isArray(raw.parts)) {
+    const text = raw.parts
+      .map(part => asRecord(part)?.text)
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join('');
+    if (text.trim()) return text;
+  }
+
+  const textPreview = pickString(raw.textPreview, raw.text_preview);
+  if (textPreview) return textPreview;
+
   if (typeof raw.content === 'string') {
     const trimmed = raw.content.trim();
     if (trimmed.startsWith('{')) {
@@ -327,7 +338,7 @@ function extractMessageText(raw: Record<string, unknown>): string | undefined {
 function parseOpenLarkMessageRecord(value: unknown): OpenLarkMessageItem | null {
   const original = asRecord(value);
   if (!original) return null;
-  const nested = asRecord(original.message);
+  const nested = asRecord(original.message) ?? asRecord(original.item);
   const rec = nested ? { ...original, ...nested } : original;
   const messageId = pickNumericId(rec.messageId, rec.message_id, rec.id);
   if (!messageId) return null;
@@ -434,6 +445,8 @@ export interface ListMembersResult {
   hasMore: boolean;
   nextCursor?: string;
 }
+
+export const OPEN_LARK_ATTACHMENT_TIMEOUT_MS = 25_000;
 
 export interface SendMessageResult {
   messageId: string;
@@ -1011,7 +1024,7 @@ export class OpenLarkClient {
       method: 'POST',
       path: '/agent/v1/image-uploads',
       body: payload,
-      timeoutMs: opts?.timeoutMs ?? 30_000,
+      timeoutMs: opts?.timeoutMs ?? OPEN_LARK_ATTACHMENT_TIMEOUT_MS,
     });
     const unwrapped = unwrapData(json);
     const image = asRecord(unwrapped.image);
@@ -1042,7 +1055,7 @@ export class OpenLarkClient {
       method: 'POST',
       path: `/agent/v1/conversations/${encodeURIComponent(feedId)}/images`,
       body: payload,
-      timeoutMs: opts?.timeoutMs ?? 30_000,
+      timeoutMs: opts?.timeoutMs ?? OPEN_LARK_ATTACHMENT_TIMEOUT_MS,
     });
     return this.parseSendResult(json);
   }
@@ -1070,7 +1083,7 @@ export class OpenLarkClient {
         threadRootId: payload.threadRootId,
       },
       body: payload.bytes,
-      timeoutMs: opts?.timeoutMs ?? 45_000,
+      timeoutMs: opts?.timeoutMs ?? OPEN_LARK_ATTACHMENT_TIMEOUT_MS,
     });
     return this.parseSendResult(json);
   }
@@ -1083,10 +1096,7 @@ export class OpenLarkClient {
     await this.requestJson({
       method: 'POST',
       path: `/agent/v1/messages/${encodeURIComponent(messageId)}/reactions`,
-      body: {
-        emojiType: emoji,
-        emoji,
-      },
+      body: { key: emoji },
       timeoutMs: opts?.timeoutMs ?? 8_000,
     });
   }

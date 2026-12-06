@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type {
   BridgeUserInfo,
   ImUserBridgeReactRequest,
@@ -26,6 +26,7 @@ import { findBestAnchorMatch, isPageOlderThanAnchor, normalizeAnchorTimeMs } fro
 import { PersistentIdCache, makeCacheNamespaceKey } from '../state/cache.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { BridgeProtocolError } from './errors.ts';
+import { deriveStableClientId } from './client-id.ts';
 import {
   mergeMessageCandidates,
   validateImUserBridgeAttachments,
@@ -683,8 +684,7 @@ export class ImUserBridgeEngine {
   }
 
   private deriveClientId(seed: string, operation: string): string {
-    const digest = createHash('sha256').update(seed).update('\0').update(operation).digest('hex');
-    return `botmux-${digest.slice(0, 40)}`;
+    return deriveStableClientId(seed, operation);
   }
 
   private async sendRichMessage(opts: {

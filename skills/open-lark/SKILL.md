@@ -38,19 +38,19 @@ Use the `open-lark` MCP server to read messages and threads, search indexed cont
 
 ### Documents, Wiki, Sheets, and Bitable
 
-- `open_lark_read_document` — Read supported document/wiki/sheet/bitable content by exactly one `url` or `token`; `documentType` is an optional hint.
+- `open_lark_read_document` — Read supported document/wiki/sheet/bitable content by its document `url`.
 - `open_lark_list_recent_documents` — List recently accessible documents.
-- `open_lark_list_document_comments` — List comments for exactly one document URL or token.
-- `open_lark_add_document_comment` — Add a text comment; requires `confirm: true` after user approval.
+- `open_lark_list_document_comments` — List comments for a document `url`.
+- `open_lark_add_document_comment` — Add `{ url, content }` as a document comment; requires `confirm: true` after user approval.
 
 ### Calendar
 
 - `open_lark_list_calendars` — List visible calendars.
-- `open_lark_get_calendar_week` — Read one week, optionally filtered by date and calendar.
-- `open_lark_search_calendar` — Search events with an optional time window.
+- `open_lark_get_calendar_week` — Read an explicit ISO `start` / `end` range of at most 62 days.
+- `open_lark_search_calendar` — Search with `query` (sent as `q`, 1–200 chars) and optional ISO `start` / `end`.
 - `open_lark_get_calendar_event` — Read one event by ID.
-- `open_lark_get_free_busy` — Read free/busy intervals for a required time window.
-- `open_lark_create_calendar_event` — Create an event; requires `confirm: true` after user approval.
+- `open_lark_get_free_busy` — Read free/busy for 1–20 numeric `userIds` over an ISO `start` / `end` range of at most 14 days.
+- `open_lark_create_calendar_event` — Create with required `calendarId`, `title`, ISO `startAt` / `endAt`, and optional `attendeeUserIds` / `attendeeEmails`; requires `confirm: true` after user approval.
 
 ### Mail
 
@@ -58,15 +58,15 @@ Use the `open-lark` MCP server to read messages and threads, search indexed cont
 - `open_lark_search_mail` — Search mail.
 - `open_lark_get_mail_thread` — Read one mail thread.
 - `open_lark_get_mail_message` — Read one mail message.
-- `open_lark_create_mail_draft` — Create a draft only; requires `confirm: true`. This tool **cannot send or deliver mail**.
+- `open_lark_create_mail_draft` — Create a draft only with `to` / `cc` / `bcc` as `{ address, name? }` objects; requires `confirm: true`. This tool **cannot send or deliver mail**.
 
 ### Todos
 
-- `open_lark_list_todos` — List todos without changing completion state.
+- `open_lark_list_todos` — List todos with the optional bounded `count` query.
 - `open_lark_search_todos` — Search todos.
 - `open_lark_get_todo` — Read one todo detail by GUID.
-- `open_lark_create_todo` — Create a todo; requires `confirm: true` after user approval.
-- `open_lark_complete_todo` — Complete a todo; requires `confirm: true` after user approval.
+- `open_lark_create_todo` — Create with required `summary` and optional `description`, ISO `dueAt`, and numeric `assigneeIds`; requires `confirm: true` after user approval.
+- `open_lark_complete_todo` — Complete with `{ completed, scope }` (`scope`: `all`, `self`, or `assignee`); requires `confirm: true` after user approval.
 
 ## Attachments
 

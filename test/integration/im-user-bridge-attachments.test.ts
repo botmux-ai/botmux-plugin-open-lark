@@ -120,7 +120,7 @@ describe('imUserBridge attachments, quote replies, and reaction safety', () => {
     assert.equal(mock.sentImages[0]?.body.data, dataBase64);
     assert.equal(mock.sentImages[0]?.body.mimeType, 'image/png');
     assert.equal(mock.sentImages[0]?.body.name, 'pixel.png');
-    assert.match(String(mock.sentImages[0]?.body.clientId), /^botmux-[a-f0-9]{40}$/);
+    assert.match(String(mock.sentImages[0]?.body.clientId), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
     const replay = await bridgeJsonCall({
       port: service.port,
@@ -348,6 +348,10 @@ describe('imUserBridge attachments, quote replies, and reaction safety', () => {
       { action: 'add', messageId: ROOT_ID, emoji: 'THUMBSUP' },
       { action: 'remove', messageId: ROOT_ID, emoji: 'THUMBSUP' },
     ]);
+    const addRequest = mock.requests.find(
+      request => request.method === 'POST' && request.pathname === `/agent/v1/messages/${ROOT_ID}/reactions`,
+    );
+    assert.deepEqual(addRequest?.body, { key: 'THUMBSUP' });
 
     const invalidAction = await bridgeJsonCall({
       port: service.port,

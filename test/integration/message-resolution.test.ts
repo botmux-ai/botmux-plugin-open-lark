@@ -45,7 +45,11 @@ describe('deep read-only message resolution and real Open Lark pagination', () =
 
   before(async () => {
     tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-ol-resolution-it-'));
-    mock = new MockOpenLarkServer({ validToken: AGENT_TOKEN, paginationStyle: 'position' });
+    mock = new MockOpenLarkServer({
+      validToken: AGENT_TOKEN,
+      paginationStyle: 'position',
+      distinctOlderCursor: true,
+    });
     const messages: OpenLarkMessageItem[] = Array.from({ length: 650 }, (_, index) => ({
       messageId: (7620761272321200000n + BigInt(index)).toString(),
       openMessageId: `om_history_${index}`,
@@ -118,6 +122,11 @@ describe('deep read-only message resolution and real Open Lark pagination', () =
     );
     assert.equal(listCalls.length, 5, 'Only the bounded five recent pages should be scanned');
     assert.equal(listCalls[0]?.query.tail, '1');
+    assert.deepEqual(
+      listCalls.slice(1).map(request => request.query.beforePosition),
+      ['551', '451', '351', '251'],
+      'nextOlderCursor must take precedence over the deliberately different minPosition',
+    );
     for (const request of listCalls.slice(1)) {
       assert.ok(request.query.beforePosition, 'Real Open Lark pagination must use beforePosition');
       assert.equal(request.query.cursor, undefined);

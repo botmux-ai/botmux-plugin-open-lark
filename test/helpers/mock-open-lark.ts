@@ -28,11 +28,72 @@ export interface MockOpenLarkOptions {
   pageSizeOverride?: number;
   sendDelayMs?: number;
   paginationStyle?: 'legacy' | 'position';
+  distinctOlderCursor?: boolean;
 }
 
 interface MockResponse {
   status: number;
   body: unknown;
+}
+
+const UUID_V5_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ISO_DATE_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every(key => allowed.includes(key));
+}
+
+function isIsoDateTime(value: unknown): value is string {
+  return typeof value === 'string' && ISO_DATE_TIME_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function isIsoDateOrDateTime(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    (ISO_DATE_RE.test(value) || ISO_DATE_TIME_RE.test(value)) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function validRange(start: unknown, end: unknown, maxDays?: number, dateTimeOnly = false): boolean {
+  if (dateTimeOnly) {
+    if (!isIsoDateTime(start) || !isIsoDateTime(end)) return false;
+  } else if (!isIsoDateOrDateTime(start) || !isIsoDateOrDateTime(end)) {
+    return false;
+  }
+  const duration = Date.parse(end as string) - Date.parse(start as string);
+  return duration > 0 && (maxDays === undefined || duration <= maxDays * 86_400_000);
+}
+
+function validNumericIds(value: unknown, min = 0, max = 50): boolean {
+  return Array.isArray(value) && value.length >= min && value.length <= max && value.every(item => typeof item === 'string' && /^\d+$/.test(item));
+}
+
+function validRecipients(value: unknown, required: boolean): boolean {
+  if (!Array.isArray(value) || value.length > 50 || (required && value.length === 0)) return false;
+  return value.every(item =>
+    isRecord(item) &&
+    hasOnlyKeys(item, ['address', 'name']) &&
+    typeof item.address === 'string' && item.address.length <= 320 && EMAIL_RE.test(item.address) &&
+    (item.name === undefined || (typeof item.name === 'string' && item.name.length <= 200)),
+  );
+}
+
+function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 8_192) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 export class MockOpenLarkServer {
@@ -48,6 +109,7 @@ export class MockOpenLarkServer {
   pageSizeOverride?: number;
   sendDelayMs: number;
   paginationStyle: 'legacy' | 'position';
+  distinctOlderCursor: boolean;
 
   readonly requests: RecordedRequest[] = [];
   readonly conversationsByOpenChat = new Map<string, MockConversationData>();
@@ -100,6 +162,7 @@ export class MockOpenLarkServer {
     this.pageSizeOverride = opts.pageSizeOverride;
     this.sendDelayMs = opts.sendDelayMs ?? 0;
     this.paginationStyle = opts.paginationStyle ?? 'legacy';
+    this.distinctOlderCursor = opts.distinctOlderCursor ?? false;
 
     this.server = http.createServer((req, res) => {
       void this.handle(req, res).catch(err => {
@@ -194,6 +257,178 @@ export class MockOpenLarkServer {
     return true;
   }
 
+  private validateRequestContracts(
+    method: string,
+    pathname: string,
+    query: Record<string, string>,
+    body: Record<string, unknown> | undefined,
+    res: http.ServerResponse,
+  ): boolean {
+    const fail = (code: string, message: string): false => {
+      this.sendJson(res, 400, { code, message });
+      return false;
+    };
+
+    const bodyUuidRoute = method === 'POST' && (
+      pathname === '/agent/v1/image-uploads' ||
+      /^\/agent\/v1\/conversations\/[^/]+\/(?:messages|images)$/.test(pathname) ||
+      /^\/agent\/v1\/messages\/[^/]+\/replies$/.test(pathname)
+    );
+    if (bodyUuidRoute && (typeof body?.clientId !== 'string' || !UUID_V5_RE.test(body.clientId))) {
+      return fail('INVALID_CLIENT_ID', 'clientId must be a deterministic RFC-4122 UUIDv5');
+    }
+    if (
+      method === 'POST' &&
+      /^\/agent\/v1\/conversations\/[^/]+\/files$/.test(pathname) &&
+      !UUID_V5_RE.test(query.clientId ?? '')
+    ) {
+      return fail('INVALID_FILE_UPLOAD', 'file query clientId must be a UUIDv5');
+    }
+
+    if (method === 'POST' && /^\/agent\/v1\/messages\/[^/]+\/reactions$/.test(pathname)) {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['key']) ||
+        typeof body.key !== 'string' ||
+        !body.key.trim() ||
+        body.key.length > 64
+      ) {
+        return fail('INVALID_INPUT', 'reaction body must contain only a non-empty key');
+      }
+    }
+
+    if (method === 'POST' && pathname === '/agent/v1/mail/drafts') {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['to', 'cc', 'bcc', 'subject', 'text', 'html', 'threadId']) ||
+        !validRecipients(body.to, true) ||
+        (body.cc !== undefined && !validRecipients(body.cc, false)) ||
+        (body.bcc !== undefined && !validRecipients(body.bcc, false))
+      ) {
+        return fail('INVALID_MAIL_DRAFT', 'mail recipients must be {address,name?} objects');
+      }
+    }
+
+    if ((method === 'GET' && pathname === '/agent/v1/documents/read') ||
+        (method === 'GET' && pathname === '/agent/v1/documents/comments')) {
+      if (!isHttpUrl(query.url) || query.token !== undefined) {
+        return fail('DOCUMENT_INVALID_URL', 'document routes require url, not token');
+      }
+    }
+    if (method === 'POST' && pathname === '/agent/v1/documents/comments') {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['url', 'content']) ||
+        !isHttpUrl(body.url) ||
+        typeof body.content !== 'string' ||
+        !body.content.trim() ||
+        body.content.length > 20_000
+      ) {
+        return fail('DOCUMENT_COMMENT_INVALID', 'document comments require exactly {url,content}');
+      }
+    }
+
+    if (method === 'GET' && pathname === '/agent/v1/calendar/week') {
+      if (
+        !hasOnlyKeys(query, ['start', 'end']) ||
+        !validRange(query.start, query.end, 62)
+      ) {
+        return fail('INVALID_CALENDAR_RANGE', 'calendar week requires start/end and at most 62 days');
+      }
+    }
+    if (method === 'GET' && pathname === '/agent/v1/calendar/free-busy') {
+      const userIds = query.userIds?.split(',');
+      if (
+        !hasOnlyKeys(query, ['start', 'end', 'userIds']) ||
+        !validRange(query.start, query.end, 14) ||
+        !validNumericIds(userIds, 1, 20)
+      ) {
+        return fail('INVALID_CALENDAR_REQUEST', 'free-busy requires start/end and 1..20 numeric userIds');
+      }
+    }
+    if (method === 'GET' && pathname === '/agent/v1/calendar/search') {
+      const hasStart = query.start !== undefined;
+      const hasEnd = query.end !== undefined;
+      if (
+        !hasOnlyKeys(query, ['q', 'start', 'end']) ||
+        typeof query.q !== 'string' ||
+        !query.q.trim() ||
+        query.q.length > 200 ||
+        hasStart !== hasEnd ||
+        (hasStart && !validRange(query.start, query.end))
+      ) {
+        return fail('INVALID_CALENDAR_REQUEST', 'calendar search requires q<=200 and paired start/end');
+      }
+    }
+    if (method === 'POST' && pathname === '/agent/v1/calendar/events') {
+      if (
+        !body ||
+        !hasOnlyKeys(body, [
+          'calendarId', 'title', 'startAt', 'endAt', 'description', 'location',
+          'attendeeUserIds', 'attendeeEmails',
+        ]) ||
+        typeof body.calendarId !== 'string' || !body.calendarId.trim() ||
+        typeof body.title !== 'string' || !body.title.trim() || body.title.length > 500 ||
+        !validRange(body.startAt, body.endAt, undefined, true) ||
+        (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 4_000)) ||
+        (body.location !== undefined && (typeof body.location !== 'string' || body.location.length > 500)) ||
+        (body.attendeeUserIds !== undefined && !validNumericIds(body.attendeeUserIds)) ||
+        (body.attendeeEmails !== undefined && (
+          !Array.isArray(body.attendeeEmails) ||
+          body.attendeeEmails.length > 50 ||
+          body.attendeeEmails.some(value => typeof value !== 'string' || value.length > 320 || !EMAIL_RE.test(value))
+        ))
+      ) {
+        return fail('INVALID_CALENDAR_EVENT', 'calendar event fields do not match the deployed contract');
+      }
+    }
+
+    if (method === 'GET' && pathname === '/agent/v1/todos') {
+      const count = Number(query.count);
+      if (
+        !hasOnlyKeys(query, ['count']) ||
+        !/^\d+$/.test(query.count ?? '') ||
+        !Number.isInteger(count) || count < 1 || count > 100
+      ) {
+        return fail('INVALID_TODO_QUERY', 'todos list requires only count between 1 and 100');
+      }
+    }
+    if (method === 'POST' && pathname === '/agent/v1/todos/compose') {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['summary', 'description', 'dueAt', 'assigneeIds']) ||
+        typeof body.summary !== 'string' || !body.summary.trim() || body.summary.length > 2_000 ||
+        (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 10_000)) ||
+        (body.dueAt !== undefined && !isIsoDateTime(body.dueAt)) ||
+        (body.assigneeIds !== undefined && !validNumericIds(body.assigneeIds))
+      ) {
+        return fail('INVALID_TODO', 'todo compose requires summary/dueAt/assigneeIds contract fields');
+      }
+    }
+    if (method === 'POST' && /^\/agent\/v1\/todos\/[^/]+\/complete$/.test(pathname)) {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['completed', 'scope']) ||
+        typeof body.completed !== 'boolean' ||
+        (body.scope !== 'all' && body.scope !== 'self' && body.scope !== 'assignee')
+      ) {
+        return fail('INVALID_TODO_COMPLETE', 'todo completion requires {completed,scope}');
+      }
+    }
+
+    return true;
+  }
+
+  private toWireMessage(message: OpenLarkMessageItem): Record<string, unknown> {
+    const { text, ...metadata } = message;
+    return {
+      ...metadata,
+      ...(text !== undefined
+        ? { parts: [{ type: 'text', text }], textPreview: text }
+        : {}),
+    };
+  }
+
   private makeSendResult(messageId: string, prefix: string): Record<string, unknown> {
     return {
       messageId,
@@ -234,6 +469,7 @@ export class MockOpenLarkServer {
     });
 
     if (!this.checkAuth(req, res)) return;
+    if (!this.validateRequestContracts(method, url.pathname, query, body, res)) return;
 
     const override = this.responseOverrides.get(`${method} ${url.pathname}`);
     if (override) {
@@ -333,18 +569,23 @@ export class MockOpenLarkServer {
       const slice = candidates.slice(start, end);
       const hasMore = start > 0;
 
+      const wireSlice = slice.map(message => this.toWireMessage(message));
       if (this.paginationStyle === 'position') {
         const minPosition = slice[0]?.position;
+        const nextOlderCursor = minPosition;
         this.sendJson(res, 200, {
-          messages: slice,
+          items: wireSlice,
           hasOlder: hasMore,
           ...(hasMore && minPosition !== undefined
-            ? { nextOlderCursor: String(minPosition), minPosition: String(minPosition) }
+            ? {
+                nextOlderCursor: String(nextOlderCursor),
+                minPosition: String(this.distinctOlderCursor ? Math.max(0, minPosition - 1) : minPosition),
+              }
             : minPosition !== undefined ? { minPosition: String(minPosition) } : {}),
         });
       } else {
         this.sendJson(res, 200, {
-          messages: slice,
+          items: wireSlice,
           hasMore,
           ...(hasMore ? { prevCursor: `page:${offsetFromEnd + slice.length}` } : {}),
         });
@@ -367,7 +608,10 @@ export class MockOpenLarkServer {
     if (method === 'POST' && url.pathname === '/agent/v1/search/page') {
       const feedId = String(body?.feedId ?? '');
       this.sendJson(res, 200, {
-        messages: this.searchPageResults.get(feedId) ?? [],
+        items: (this.searchPageResults.get(feedId) ?? []).map(message => ({
+          ...this.toWireMessage(message),
+          ...(message.text !== undefined ? { snippet: message.text } : {}),
+        })),
         hasMore: false,
       });
       return;
@@ -375,7 +619,10 @@ export class MockOpenLarkServer {
 
     if (method === 'GET' && url.pathname === '/agent/v1/search/in-chat') {
       this.sendJson(res, 200, {
-        messages: this.inChatSearchResults.get(String(query.feedId ?? '')) ?? [],
+        items: (this.inChatSearchResults.get(String(query.feedId ?? '')) ?? []).map(message => ({
+          ...this.toWireMessage(message),
+          ...(message.text !== undefined ? { snippet: message.text } : {}),
+        })),
         hasMore: false,
       });
       return;
@@ -383,7 +630,10 @@ export class MockOpenLarkServer {
 
     if (method === 'GET' && url.pathname === '/agent/v1/search/stored') {
       this.sendJson(res, 200, {
-        messages: this.storedSearchResults.get(String(query.feedId ?? '')) ?? [],
+        items: (this.storedSearchResults.get(String(query.feedId ?? '')) ?? []).map(message => ({
+          ...this.toWireMessage(message),
+          ...(message.text !== undefined ? { snippet: message.text } : {}),
+        })),
         hasMore: false,
       });
       return;
@@ -396,7 +646,7 @@ export class MockOpenLarkServer {
         this.sendJson(res, 404, { code: 'message_not_found', message: 'Message not found' });
         return;
       }
-      this.sendJson(res, 200, { message });
+      this.sendJson(res, 200, { attachments: [], item: this.toWireMessage(message) });
       return;
     }
 
@@ -449,7 +699,7 @@ export class MockOpenLarkServer {
     const reactMatch = /^\/agent\/v1\/messages\/([^/]+)\/reactions$/.exec(url.pathname);
     if (method === 'POST' && reactMatch) {
       const messageId = decodeURIComponent(reactMatch[1]!);
-      const emoji = String(body?.emojiType ?? body?.emoji ?? '');
+      const emoji = String(body?.key ?? '');
       this.reactions.push({ action: 'add', messageId, emoji });
       this.sendJson(res, 200, { ok: true, messageId, emojiType: emoji });
       return;

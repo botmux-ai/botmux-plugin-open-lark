@@ -16,6 +16,7 @@ import { MockOpenLarkServer } from '../helpers/mock-open-lark.ts';
 const AGENT_TOKEN = 'ol_mcp_expanded_agent_secret_token_must_not_leak_99887766';
 const FEED_ID = '7620761272321100950';
 const ROOT_ID = '7620761272321100951';
+const DOCUMENT_URL = 'https://example.invalid/documents/doc_1';
 
 function textOf(result: McpToolCallResult): string {
   return result.content.map(item => item.text).join('\n');
@@ -119,26 +120,26 @@ describe('expanded Open Lark stdio MCP tools', () => {
       { name: 'open_lark_search_messages', args: { query: '', chatId: FEED_ID, startTime: 1764500000, endTime: 1764502000 }, method: 'POST', path: '/agent/v1/search/page' },
       { name: 'open_lark_search_people', args: { query: 'test person' }, method: 'GET', path: '/agent/v1/search/people' },
       { name: 'open_lark_search_documents', args: { query: 'design document' }, method: 'GET', path: '/agent/v1/search/documents' },
-      { name: 'open_lark_read_document', args: { token: 'doc_token_1' }, method: 'GET', path: '/agent/v1/documents/read' },
+      { name: 'open_lark_read_document', args: { url: DOCUMENT_URL }, method: 'GET', path: '/agent/v1/documents/read' },
       { name: 'open_lark_list_recent_documents', args: {}, method: 'GET', path: '/agent/v1/documents/recent' },
-      { name: 'open_lark_list_document_comments', args: { token: 'doc_token_1' }, method: 'GET', path: '/agent/v1/documents/comments' },
-      { name: 'open_lark_add_document_comment', args: { token: 'doc_token_1', text: 'Review comment', confirm: true }, method: 'POST', path: '/agent/v1/documents/comments' },
+      { name: 'open_lark_list_document_comments', args: { url: DOCUMENT_URL }, method: 'GET', path: '/agent/v1/documents/comments' },
+      { name: 'open_lark_add_document_comment', args: { url: DOCUMENT_URL, content: 'Review comment', confirm: true }, method: 'POST', path: '/agent/v1/documents/comments' },
       { name: 'open_lark_list_calendars', args: {}, method: 'GET', path: '/agent/v1/calendar/calendars' },
-      { name: 'open_lark_get_calendar_week', args: { date: '2026-01-05' }, method: 'GET', path: '/agent/v1/calendar/week' },
-      { name: 'open_lark_search_calendar', args: { query: 'planning' }, method: 'GET', path: '/agent/v1/calendar/search' },
+      { name: 'open_lark_get_calendar_week', args: { start: '2026-01-05', end: '2026-01-12' }, method: 'GET', path: '/agent/v1/calendar/week' },
+      { name: 'open_lark_search_calendar', args: { query: 'planning', start: '2026-01-01T00:00:00Z', end: '2026-02-01T00:00:00Z' }, method: 'GET', path: '/agent/v1/calendar/search' },
       { name: 'open_lark_get_calendar_event', args: { eventId: 'event_1' }, method: 'GET', path: '/agent/v1/calendar/event/event_1' },
-      { name: 'open_lark_get_free_busy', args: { startTime: '2026-01-05T00:00:00Z', endTime: '2026-01-06T00:00:00Z', calendarIds: ['calendar_1'] }, method: 'GET', path: '/agent/v1/calendar/free-busy' },
-      { name: 'open_lark_create_calendar_event', args: { title: 'Planning', startTime: '2026-01-05T01:00:00Z', endTime: '2026-01-05T02:00:00Z', confirm: true }, method: 'POST', path: '/agent/v1/calendar/events' },
+      { name: 'open_lark_get_free_busy', args: { start: '2026-01-05T00:00:00Z', end: '2026-01-06T00:00:00Z', userIds: ['7001', '7002'] }, method: 'GET', path: '/agent/v1/calendar/free-busy' },
+      { name: 'open_lark_create_calendar_event', args: { calendarId: 'calendar_1', title: 'Planning', startAt: '2026-01-05T01:00:00Z', endAt: '2026-01-05T02:00:00Z', description: 'Plan milestones', location: 'Online', attendeeUserIds: ['7001'], attendeeEmails: ['guest@example.invalid'], confirm: true }, method: 'POST', path: '/agent/v1/calendar/events' },
       { name: 'open_lark_list_mail_threads', args: {}, method: 'GET', path: '/agent/v1/mail/threads' },
       { name: 'open_lark_search_mail', args: { query: 'quarterly plan' }, method: 'GET', path: '/agent/v1/mail/search' },
       { name: 'open_lark_get_mail_thread', args: { threadId: 'thread_1' }, method: 'GET', path: '/agent/v1/mail/threads/thread_1' },
       { name: 'open_lark_get_mail_message', args: { messageId: 'mail_1' }, method: 'GET', path: '/agent/v1/mail/messages/mail_1' },
-      { name: 'open_lark_create_mail_draft', args: { to: ['recipient@example.invalid'], subject: 'Draft only', text: 'Draft body', confirm: true }, method: 'POST', path: '/agent/v1/mail/drafts' },
-      { name: 'open_lark_list_todos', args: {}, method: 'GET', path: '/agent/v1/todos' },
+      { name: 'open_lark_create_mail_draft', args: { to: [{ address: 'recipient@example.invalid', name: 'Recipient' }], cc: [{ address: 'copy@example.invalid' }], subject: 'Draft only', text: 'Draft body', confirm: true }, method: 'POST', path: '/agent/v1/mail/drafts' },
+      { name: 'open_lark_list_todos', args: { count: 5 }, method: 'GET', path: '/agent/v1/todos' },
       { name: 'open_lark_search_todos', args: { query: 'release' }, method: 'GET', path: '/agent/v1/todos/search' },
       { name: 'open_lark_get_todo', args: { guid: 'todo_1' }, method: 'GET', path: '/agent/v1/todos/todo_1/detail' },
-      { name: 'open_lark_create_todo', args: { title: 'Prepare release checklist', confirm: true }, method: 'POST', path: '/agent/v1/todos/compose' },
-      { name: 'open_lark_complete_todo', args: { guid: 'todo_1', confirm: true }, method: 'POST', path: '/agent/v1/todos/todo_1/complete' },
+      { name: 'open_lark_create_todo', args: { summary: 'Prepare release checklist', description: 'Check artifacts', dueAt: '2026-01-06T09:00:00+08:00', assigneeIds: ['7001'], confirm: true }, method: 'POST', path: '/agent/v1/todos/compose' },
+      { name: 'open_lark_complete_todo', args: { guid: 'todo_1', completed: true, scope: 'self', confirm: true }, method: 'POST', path: '/agent/v1/todos/todo_1/complete' },
     ];
 
     for (const testCase of cases) {
@@ -172,6 +173,54 @@ describe('expanded Open Lark stdio MCP tools', () => {
       allHistory: true,
       limit: 50,
     });
+    const requestFor = (method: string, path: string) =>
+      mock.requests.find(request => request.method === method && request.pathname === path);
+    assert.deepEqual(requestFor('POST', '/agent/v1/mail/drafts')?.body, {
+      to: [{ address: 'recipient@example.invalid', name: 'Recipient' }],
+      cc: [{ address: 'copy@example.invalid' }],
+      subject: 'Draft only',
+      text: 'Draft body',
+    });
+    assert.deepEqual(requestFor('POST', '/agent/v1/documents/comments')?.body, {
+      url: DOCUMENT_URL,
+      content: 'Review comment',
+    });
+    assert.deepEqual(requestFor('POST', '/agent/v1/calendar/events')?.body, {
+      calendarId: 'calendar_1',
+      title: 'Planning',
+      startAt: '2026-01-05T01:00:00Z',
+      endAt: '2026-01-05T02:00:00Z',
+      description: 'Plan milestones',
+      location: 'Online',
+      attendeeUserIds: ['7001'],
+      attendeeEmails: ['guest@example.invalid'],
+    });
+    assert.deepEqual(requestFor('POST', '/agent/v1/todos/compose')?.body, {
+      summary: 'Prepare release checklist',
+      description: 'Check artifacts',
+      dueAt: '2026-01-06T09:00:00+08:00',
+      assigneeIds: ['7001'],
+    });
+    assert.deepEqual(requestFor('POST', '/agent/v1/todos/todo_1/complete')?.body, {
+      completed: true,
+      scope: 'self',
+    });
+    assert.deepEqual(requestFor('GET', '/agent/v1/calendar/week')?.query, {
+      start: '2026-01-05',
+      end: '2026-01-12',
+    });
+    assert.deepEqual(requestFor('GET', '/agent/v1/calendar/search')?.query, {
+      q: 'planning',
+      start: '2026-01-01T00:00:00Z',
+      end: '2026-02-01T00:00:00Z',
+    });
+    assert.deepEqual(requestFor('GET', '/agent/v1/calendar/free-busy')?.query, {
+      start: '2026-01-05T00:00:00Z',
+      end: '2026-01-06T00:00:00Z',
+      userIds: '7001,7002',
+    });
+    assert.deepEqual(requestFor('GET', '/agent/v1/todos')?.query, { count: '5' });
+
     const draftPaths = mock.requests.filter(request => request.pathname.startsWith('/agent/v1/mail/'));
     assert.ok(draftPaths.every(request => !/\/send|\/deliver/.test(request.pathname)));
   });
@@ -179,7 +228,7 @@ describe('expanded Open Lark stdio MCP tools', () => {
   it('requires explicit confirmation for new writes and returns redacted bounded upstream errors', async () => {
     const beforeDrafts = mock.requests.filter(request => request.pathname === '/agent/v1/mail/drafts').length;
     const denied = await executeMcpTool('open_lark_create_mail_draft', {
-      to: ['recipient@example.invalid'],
+      to: [{ address: 'recipient@example.invalid' }],
       subject: 'Not approved',
     }, { pluginHome: tmp });
     assert.equal(denied.isError, true);
@@ -193,11 +242,83 @@ describe('expanded Open Lark stdio MCP tools', () => {
       code: 'upstream_failure',
       message: `Upstream rejected request with token ${AGENT_TOKEN}`,
     }, 500);
-    const failed = await executeMcpTool('open_lark_read_document', { token: 'doc_token_1' }, { pluginHome: tmp });
+    const failed = await executeMcpTool('open_lark_read_document', { url: DOCUMENT_URL }, { pluginHome: tmp });
     assert.equal(failed.isError, true);
     assert.ok(textOf(failed).includes('upstream_failure'));
     assert.ok(!textOf(failed).includes(AGENT_TOKEN));
     assert.ok(Buffer.byteLength(textOf(failed), 'utf8') <= 8 * 1024);
+  });
+
+  it('rejects legacy field shapes and out-of-range contract inputs before making upstream calls', async () => {
+    const cases: Array<{ name: string; args: Record<string, unknown>; path: string }> = [
+      {
+        name: 'open_lark_create_mail_draft',
+        args: { to: ['recipient@example.invalid'], subject: 'Legacy recipients', confirm: true },
+        path: '/agent/v1/mail/drafts',
+      },
+      {
+        name: 'open_lark_add_document_comment',
+        args: { url: DOCUMENT_URL, text: 'Legacy text field', confirm: true },
+        path: '/agent/v1/documents/comments',
+      },
+      {
+        name: 'open_lark_create_calendar_event',
+        args: {
+          calendarId: 'calendar_1',
+          title: 'x'.repeat(501),
+          startAt: '2026-01-05T01:00:00Z',
+          endAt: '2026-01-05T02:00:00Z',
+          confirm: true,
+        },
+        path: '/agent/v1/calendar/events',
+      },
+      {
+        name: 'open_lark_create_todo',
+        args: { title: 'Legacy title field', confirm: true },
+        path: '/agent/v1/todos/compose',
+      },
+      {
+        name: 'open_lark_create_todo',
+        args: { summary: 'Invalid due date', dueAt: '2026-01-06', confirm: true },
+        path: '/agent/v1/todos/compose',
+      },
+      {
+        name: 'open_lark_get_calendar_week',
+        args: { date: '2026-01-05' },
+        path: '/agent/v1/calendar/week',
+      },
+      {
+        name: 'open_lark_get_free_busy',
+        args: {
+          start: '2026-01-05T00:00:00Z',
+          end: '2026-01-06T00:00:00Z',
+          userIds: Array.from({ length: 21 }, (_, index) => String(7000 + index)),
+        },
+        path: '/agent/v1/calendar/free-busy',
+      },
+      {
+        name: 'open_lark_search_calendar',
+        args: { query: 'x'.repeat(201) },
+        path: '/agent/v1/calendar/search',
+      },
+      {
+        name: 'open_lark_list_todos',
+        args: { count: 0 },
+        path: '/agent/v1/todos',
+      },
+      {
+        name: 'open_lark_read_document',
+        args: { token: 'legacy_token' },
+        path: '/agent/v1/documents/read',
+      },
+    ];
+    for (const testCase of cases) {
+      const beforeCount = mock.requests.length;
+      const result = await executeMcpTool(testCase.name, testCase.args, { pluginHome: tmp });
+      assert.equal(result.isError, true, `${testCase.name} should reject invalid contract input`);
+      assert.equal(mock.requests.length, beforeCount, `${testCase.name} must fail before upstream I/O`);
+      assert.ok(!mock.requests.some(request => request.pathname === testCase.path));
+    }
   });
 
   it('truncates large successful responses while preserving valid JSON and redaction', async () => {
