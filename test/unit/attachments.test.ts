@@ -54,9 +54,19 @@ describe('imUserBridge attachment validation', () => {
       file: true,
       quote: true,
       react: true,
+      mentions: true,
+      emojis: true,
+      richText: true,
+      postTitle: true,
+      inlineImages: true,
       maxImageBytes: 7 * 1024 * 1024,
       maxFileBytes: 20 * 1024 * 1024,
       maxAttachments: 5,
+      endpoints: {
+        members: '/botmux/im-user-bridge/members',
+        emojis: '/botmux/im-user-bridge/emojis',
+        media: '/botmux/im-user-bridge/media',
+      },
     });
     assert.equal(IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES, 25 * 1024 * 1024);
   });
@@ -102,6 +112,46 @@ describe('imUserBridge attachment validation', () => {
       ),
       400,
       'too_many_attachments',
+    );
+  });
+
+  it('accepts only UUID inline image IDs and rejects malformed, duplicate, or file-scoped IDs', () => {
+    const uuid = '123e4567-e89b-42d3-a456-426614174000';
+    const secondUuid = '123e4567-e89b-52d3-a456-426614174001';
+    const valid = validateImUserBridgeAttachments([
+      attachment({ inlineId: uuid }),
+      attachment({ inlineId: secondUuid }),
+    ]);
+    assert.equal(valid[0]?.inlineId, uuid);
+    assert.equal(valid[1]?.inlineId, secondUuid);
+    for (const inlineId of [
+      'short',
+      'safe_image-001',
+      'contains/slash-001',
+      'contains..dot-001',
+      'a'.repeat(65),
+      '',
+    ]) {
+      expectProtocolError(
+        () => validateImUserBridgeAttachments([attachment({ inlineId })]),
+        400,
+        'invalid_attachment_inline_id',
+      );
+    }
+    expectProtocolError(
+      () => validateImUserBridgeAttachments([
+        attachment({ kind: 'file', mimeType: 'application/octet-stream', inlineId: uuid }),
+      ]),
+      400,
+      'invalid_attachment_inline_id',
+    );
+    expectProtocolError(
+      () => validateImUserBridgeAttachments([
+        attachment({ inlineId: uuid }),
+        attachment({ inlineId: uuid }),
+      ]),
+      400,
+      'invalid_attachment_inline_id',
     );
   });
 

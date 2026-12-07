@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import { deriveStableClientId } from '../../src/bridge/client-id.ts';
 import {
   OPEN_LARK_ATTACHMENT_TIMEOUT_MS,
+  parseOpenLarkEmojiCatalog,
   parseOpenLarkMessage,
   parseOpenLarkMessageList,
 } from '../../src/openlark/client.ts';
+import {
+  validateAndFilterEmojis,
+  validateAndFilterMentions,
+} from '../../src/bridge/engine.ts';
 
 const UUID_V5_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -65,6 +70,52 @@ describe('Open Lark wire contract fixtures', () => {
     assert.equal(parsed.length, 2);
     assert.equal(parsed[0]?.text, 'Preview-only anchor text');
     assert.equal(parsed[1]?.text, 'Part-based anchor text');
+  });
+
+  it('parses the real emoji {items,groups} catalog and allowlists only safe icon filenames', () => {
+    const parsed = parseOpenLarkEmojiCatalog({
+      items: [
+        {
+          key: 'OK',
+          label: 'OK',
+          imageUrl: '/agent/v1/media/emoji_ok_v2.png',
+          skinKeys: ['OK_LIGHT', 'OK_DARK'],
+          description: 'must not become a public response field',
+        },
+        { key: 'NEW', label: 'New', imageUrl: '/agent/v1/media/v2_extensionless', skinKeys: [] },
+        { key: 'BAD', label: 'Bad', imageUrl: '/agent/v1/media/emoji_bad..png', skinKeys: [] },
+        { key: '', label: 'missing key', imageUrl: '/agent/v1/media/emoji_missing.png' },
+      ],
+      groups: [{ id: 'people', keys: ['OK', 'NEW', 'BAD'] }],
+    });
+    assert.equal(parsed.items.length, 3);
+    assert.deepEqual(parsed.items[0], {
+      key: 'OK',
+      label: 'OK',
+      iconKey: 'emoji_ok_v2.png',
+      resourceKey: 'emoji_ok_v2.png',
+      skinKeys: ['OK_LIGHT', 'OK_DARK'],
+    });
+    assert.equal(parsed.items[1]?.iconKey, undefined);
+    assert.equal(parsed.items[2]?.iconKey, undefined);
+    assert.deepEqual(parsed.groups, [{ id: 'people', keys: ['OK', 'NEW', 'BAD'] }]);
+  });
+
+  it('filters mentions and emojis against exact source-text markers', () => {
+    const text = '@Alice @所有人 [OK]';
+    assert.deepEqual(validateAndFilterMentions([
+      { id: '1001', name: 'Alice' },
+      { id: '1002', name: 'Missing' },
+      { id: 'all', name: '所有人', isAll: true },
+    ], text), [
+      { userId: '1001', name: 'Alice' },
+      { userId: 'all', name: '所有人' },
+    ]);
+    assert.deepEqual(validateAndFilterEmojis([
+      { key: 'OK', label: 'OK' },
+      { key: 'NO', label: 'Missing' },
+      { key: '', label: 'OK' },
+    ], text), [{ key: 'OK', label: 'OK' }]);
   });
 
   it('keeps each attachment upstream timeout below the 40-second gateway budget', () => {

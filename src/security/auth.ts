@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type http from 'node:http';
 
 export const MAX_BRIDGE_BODY_BYTES = 256 * 1024; // 256 KiB for text-only bridge routes
+export const MAX_BRIDGE_MEMBERS_BODY_BYTES = 16 * 1024; // 16 KiB for read-only member autocomplete
 export const MAX_BRIDGE_SEND_BODY_BYTES = 38 * 1024 * 1024; // 25 MiB decoded + base64/JSON overhead
 export const MAX_CONTROL_BODY_BYTES = 64 * 1024; // 64 KiB
 

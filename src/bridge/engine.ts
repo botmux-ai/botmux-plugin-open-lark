@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type {
   BridgeUserInfo,
+  ImUserBridgeEditorType,
+  ImUserBridgeEmoji,
+  ImUserBridgeEmojiCatalogResponse,
+  ImUserBridgeMembersRequest,
+  ImUserBridgeMembersResponse,
+  ImUserBridgeMention,
   ImUserBridgeReactRequest,
   ImUserBridgeReactResponse,
   ImUserBridgeSendRequest,
@@ -10,6 +16,7 @@ import type {
   MentionBotConfig,
   MessageAnchor,
   OpenLarkConversationInfo,
+  OpenLarkEmojiCatalogItem,
   OpenLarkMemberItem,
   OpenLarkMessageItem,
   OpenLarkMention,
@@ -48,6 +55,16 @@ const ANCHOR_SEARCH_WINDOW_SECONDS = 5 * 60;
 const MAX_SEARCH_HYDRATIONS = 6;
 const SEARCH_REQUEST_TIMEOUT_MS = 5_000;
 const HYDRATION_REQUEST_TIMEOUT_MS = 2_000;
+const EMOJI_CATALOG_TTL_MS = 10 * 60_000;
+const EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
+const INLINE_IMAGE_MARKER = '￼';
+const EDITOR_TYPES = new Set<ImUserBridgeEditorType>(['simple', 'rich', 'markdown', 'post']);
+
+interface CachedEmojiCatalogEntry {
+  response: ImUserBridgeEmojiCatalogResponse;
+  resourceKeys: Map<string, string>;
+  expiresAt: number;
+}
 
 interface CachedStatusEntry {
   value: ImUserBridgeStatusResponse;
@@ -70,6 +87,7 @@ export interface BridgeEngineOptions {
   registry?: SecretRegistry;
   statusTimeoutMs?: number;
   statusCacheTtlMs?: number;
+  emojiCacheTtlMs?: number;
   now?: () => number;
 }
 
@@ -152,6 +170,92 @@ export function applyBotMentionPrefix(
   };
 }
 
+function validateEditorType(raw: unknown): ImUserBridgeEditorType | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !EDITOR_TYPES.has(raw as ImUserBridgeEditorType)) {
+    throw new BridgeProtocolError(
+      400,
+      'invalid_editor_type',
+      'editorType must be "simple", "rich", "markdown", or "post".',
+    );
+  }
+  return raw as ImUserBridgeEditorType;
+}
+
+function validateTitle(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BridgeProtocolError(400, 'invalid_title', 'title must be a string.');
+  }
+  const title = raw.trim();
+  if (Array.from(title).length > 256) {
+    throw new BridgeProtocolError(400, 'invalid_title', 'title must be at most 256 characters after trim.');
+  }
+  return title || undefined;
+}
+
+export function validateAndFilterMentions(
+  raw: ImUserBridgeMention[] | undefined,
+  text: string,
+): OpenLarkMention[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new BridgeProtocolError(400, 'invalid_mentions', 'mentions must be an array.');
+  }
+  if (raw.length > 50) {
+    throw new BridgeProtocolError(400, 'too_many_mentions', 'At most 50 mentions are allowed.');
+  }
+  const mentions: OpenLarkMention[] = [];
+  for (const value of raw as unknown[]) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new BridgeProtocolError(400, 'invalid_mention', 'Each mention must be an object.');
+    }
+    const mention = value as ImUserBridgeMention;
+    if (
+      typeof mention.id !== 'string' ||
+      !mention.id.trim() ||
+      typeof mention.name !== 'string' ||
+      !mention.name.trim() ||
+      (mention.isAll !== undefined && typeof mention.isAll !== 'boolean')
+    ) {
+      throw new BridgeProtocolError(
+        400,
+        'invalid_mention',
+        'Each mention requires non-empty id/name and an optional boolean isAll.',
+      );
+    }
+    const name = mention.isAll === true ? '所有人' : mention.name.trim();
+    // Open Lark rejects MENTION_NOT_IN_TEXT; omit mentions without an exact textual @name.
+    if (!text.includes(`@${name}`)) continue;
+    mentions.push({ userId: mention.isAll === true ? 'all' : mention.id.trim(), name });
+  }
+  return mentions;
+}
+
+export function validateAndFilterEmojis(
+  raw: ImUserBridgeEmoji[] | undefined,
+  text: string,
+): ImUserBridgeEmoji[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new BridgeProtocolError(400, 'invalid_emojis', 'emojis must be an array.');
+  }
+  if (raw.length > 100) {
+    throw new BridgeProtocolError(400, 'too_many_emojis', 'At most 100 emojis are allowed.');
+  }
+  const emojis: ImUserBridgeEmoji[] = [];
+  for (const value of raw as unknown[]) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const emoji = value as ImUserBridgeEmoji;
+    if (typeof emoji.key !== 'string' || typeof emoji.label !== 'string') continue;
+    const key = emoji.key.trim();
+    const label = emoji.label.trim();
+    if (!key || !label || !text.includes(`[${label}]`)) continue;
+    emojis.push({ key, label });
+  }
+  return emojis;
+}
+
 export class ImUserBridgeEngine {
   private settings: LoadedPluginSettings;
   private client: OpenLarkClient | null = null;
@@ -159,11 +263,14 @@ export class ImUserBridgeEngine {
   private readonly registry: SecretRegistry;
   private readonly statusTimeoutMs: number;
   private readonly statusReadyTtlMs: number;
+  private readonly emojiCacheTtlMs: number;
   private readonly now: () => number;
 
   private statusCache: CachedStatusEntry | null = null;
   private lastKnownUser: BridgeUserInfo | null = null;
   private readonly membersCache = new Map<string, CachedMembersEntry>();
+  private emojiCatalogCache: CachedEmojiCatalogEntry | null = null;
+  private emojiCatalogInFlight: Promise<CachedEmojiCatalogEntry> | null = null;
   private readonly completedRequests = new Map<string, IdempotencyRecord>();
   private readonly inFlightRequests = new Map<string, Promise<ImUserBridgeSendResponse>>();
 
@@ -173,6 +280,7 @@ export class ImUserBridgeEngine {
     this.registry = opts.registry ?? defaultSecretRegistry;
     this.statusTimeoutMs = opts.statusTimeoutMs ?? 2_200;
     this.statusReadyTtlMs = opts.statusCacheTtlMs ?? STATUS_READY_CACHE_TTL_MS;
+    this.emojiCacheTtlMs = opts.emojiCacheTtlMs ?? EMOJI_CATALOG_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
     this.rebuildClient();
   }
@@ -181,6 +289,8 @@ export class ImUserBridgeEngine {
     this.statusCache = null;
     this.lastKnownUser = null;
     this.membersCache.clear();
+    this.emojiCatalogCache = null;
+    this.emojiCatalogInFlight = null;
     if (this.settings.token && this.settings.config.openLark.baseUrl) {
       this.registry.register(this.settings.token);
       this.client = new OpenLarkClient({
@@ -350,6 +460,112 @@ export class ImUserBridgeEngine {
       isP2p: info.isP2p,
     });
     return info;
+  }
+
+  /**
+   * Read-only member autocomplete. Query search uses GET and never invokes read-position APIs.
+   */
+  async getMembers(req: ImUserBridgeMembersRequest): Promise<ImUserBridgeMembersResponse> {
+    if (req.platform !== undefined && req.platform !== 'lark') {
+      throw new BridgeProtocolError(400, 'unsupported_platform', 'Only platform "lark" is supported.');
+    }
+    if (typeof req.chatId !== 'string' || !req.chatId.trim()) {
+      throw new BridgeProtocolError(400, 'invalid_chat_id', 'chatId is required');
+    }
+    if (req.q !== undefined && typeof req.q !== 'string') {
+      throw new BridgeProtocolError(400, 'invalid_request', 'q must be a string');
+    }
+    if (
+      req.limit !== undefined &&
+      (typeof req.limit !== 'number' || !Number.isFinite(req.limit))
+    ) {
+      throw new BridgeProtocolError(400, 'invalid_request', 'limit must be a finite number');
+    }
+    const limit = Math.min(100, Math.max(1, Math.trunc(req.limit ?? 50)));
+    const q = req.q?.trim() ?? '';
+    const chatInfo = await this.resolveConversation(req.chatId);
+    const client = this.requireClient();
+    const result = await this.mapUpstreamErrors(() =>
+      client.listMembers(chatInfo.feedId, { limit, ...(q ? { q } : {}) }),
+    );
+    const isP2p =
+      isDirectChatType(req.chatType) ||
+      isDirectChatType(chatInfo.chatType) ||
+      chatInfo.isP2p === true;
+    return {
+      ok: true,
+      platform: 'lark',
+      members: result.members.map(member => {
+        const userType = (member.userType ?? '').toLowerCase();
+        return {
+          id: member.userId,
+          name: member.name,
+          ...(member.enName ? { enName: member.enName } : {}),
+          ...(member.pinyin ? { pinyin: member.pinyin } : {}),
+          kind: userType === 'agent' || userType === 'bot' ? 'bot' : 'user',
+        };
+      }),
+      supportsMentionAll: !isP2p,
+    };
+  }
+
+  private async loadEmojiCatalog(): Promise<CachedEmojiCatalogEntry> {
+    const cached = this.emojiCatalogCache;
+    if (cached && cached.expiresAt > this.now()) return cached;
+    if (this.emojiCatalogInFlight) return this.emojiCatalogInFlight;
+
+    const client = this.requireClient();
+    const request = (async (): Promise<CachedEmojiCatalogEntry> => {
+      const catalog = await this.mapUpstreamErrors(() => client.getEmojiCatalog());
+      const resourceKeys = new Map<string, string>();
+      const emojis = catalog.items.map((item: OpenLarkEmojiCatalogItem) => {
+        if (item.iconKey && item.resourceKey) {
+          resourceKeys.set(item.iconKey, item.resourceKey);
+        }
+        return {
+          key: item.key,
+          label: item.label,
+          ...(item.iconKey ? { iconKey: item.iconKey } : {}),
+          ...(item.skinKeys ? { skinKeys: [...item.skinKeys] } : {}),
+        };
+      });
+      const entry: CachedEmojiCatalogEntry = {
+        response: {
+          ok: true,
+          platform: 'lark',
+          emojis,
+          groups: catalog.groups.map(group => ({ id: group.id, keys: [...group.keys] })),
+        },
+        resourceKeys,
+        expiresAt: this.now() + this.emojiCacheTtlMs,
+      };
+      // A settings reload may have switched account while this request was in flight.
+      if (this.client === client) this.emojiCatalogCache = entry;
+      return entry;
+    })();
+    this.emojiCatalogInFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (this.emojiCatalogInFlight === request) this.emojiCatalogInFlight = null;
+    }
+  }
+
+  async getEmojis(): Promise<ImUserBridgeEmojiCatalogResponse> {
+    return (await this.loadEmojiCatalog()).response;
+  }
+
+  async getEmojiMedia(iconKey: string): Promise<{ bytes: Buffer; contentType: string }> {
+    if (!EMOJI_MEDIA_KEY_RE.test(iconKey) || iconKey.includes('..')) {
+      throw new BridgeProtocolError(400, 'invalid_media_key', 'Invalid emoji media key.');
+    }
+    const catalog = await this.loadEmojiCatalog();
+    const resourceKey = catalog.resourceKeys.get(iconKey);
+    if (!resourceKey) {
+      throw new BridgeProtocolError(404, 'emoji_media_not_found', 'Emoji media key is not allowlisted.');
+    }
+    const client = this.requireClient();
+    return this.mapUpstreamErrors(() => client.getEmojiMedia(resourceKey));
   }
 
   /**
@@ -695,14 +911,19 @@ export class ImUserBridgeEngine {
     replyToMessageId?: string;
     text: string;
     mentions: OpenLarkMention[];
+    editorType: ImUserBridgeEditorType;
+    title?: string;
+    emojis: ImUserBridgeEmoji[];
     images?: OpenLarkImageReference[];
     clientId: string;
   }): Promise<SendMessageResult> {
     const payload = {
       text: opts.text,
       mentions: opts.mentions,
-      editorType: 'rich' as const,
+      editorType: opts.editorType,
       clientId: opts.clientId,
+      ...(opts.title ? { title: opts.title } : {}),
+      ...(opts.emojis.length ? { emojis: opts.emojis } : {}),
       ...(opts.images?.length ? { images: opts.images } : {}),
     };
     if (opts.scope === 'thread') {
@@ -728,6 +949,9 @@ export class ImUserBridgeEngine {
     replyToMessageId?: string;
     text: string;
     mentions: OpenLarkMention[];
+    editorType?: ImUserBridgeEditorType;
+    title?: string;
+    emojis: ImUserBridgeEmoji[];
     attachments: ValidatedImUserBridgeAttachment[];
     clientIdSeed: string;
   }): Promise<{ primary: SendMessageResult; all: SendMessageResult[] }> {
@@ -751,8 +975,28 @@ export class ImUserBridgeEngine {
       );
     }
 
-    const hasTextOrMention = Boolean(opts.text.trim() || opts.mentions.length > 0);
-    const useDirectSingleImage = images.length === 1 && !hasTextOrMention;
+    const inlineImages = images.filter(image =>
+      Boolean(
+        image.inlineId &&
+        opts.text.includes(`${INLINE_IMAGE_MARKER}${image.inlineId}${INLINE_IMAGE_MARKER}`),
+      ),
+    );
+    const hasInlineImages = inlineImages.length > 0;
+    const title = opts.title && (
+      opts.editorType === 'rich' ||
+      opts.editorType === 'markdown' ||
+      opts.editorType === 'post' ||
+      hasInlineImages
+    ) ? opts.title : undefined;
+    const editorType: ImUserBridgeEditorType = hasInlineImages
+      ? opts.editorType === 'markdown'
+        ? 'markdown'
+        : title
+          ? 'post'
+          : opts.editorType === 'post' ? 'post' : 'rich'
+      : opts.editorType ?? 'rich';
+    const hasTextOrMention = Boolean(opts.text.trim() || opts.mentions.length > 0 || title);
+    const useDirectSingleImage = images.length === 1 && !hasTextOrMention && !hasInlineImages;
     if (useDirectSingleImage) {
       const image = images[0]!;
       results.push(
@@ -772,9 +1016,27 @@ export class ImUserBridgeEngine {
     } else if (images.length > 0 || hasTextOrMention) {
       const imageReferences: OpenLarkImageReference[] = [];
       const placeholders: string[] = [];
+      const usedImageIds = new Set(images.map(image => image.inlineId).filter((id): id is string => Boolean(id)));
       for (let index = 0; index < images.length; index++) {
         const image = images[index]!;
-        const id = `image-${index + 1}`;
+        const inlineMarker = image.inlineId
+          ? `${INLINE_IMAGE_MARKER}${image.inlineId}${INLINE_IMAGE_MARKER}`
+          : '';
+        const isInline = Boolean(inlineMarker && opts.text.includes(inlineMarker));
+        let id: string;
+        if (isInline) {
+          id = image.inlineId!;
+        } else {
+          let collision = 0;
+          do {
+            id = this.deriveClientId(
+              opts.clientIdSeed,
+              `image-reference-${index + 1}${collision ? `-${collision}` : ''}`,
+            );
+            collision += 1;
+          } while (usedImageIds.has(id));
+          usedImageIds.add(id);
+        }
         const key = await opts.client.uploadImage({
           clientId: this.deriveClientId(opts.clientIdSeed, `image-upload-${index + 1}`),
           data: image.dataBase64,
@@ -788,7 +1050,7 @@ export class ImUserBridgeEngine {
           ...(image.width !== undefined ? { width: image.width } : {}),
           ...(image.height !== undefined ? { height: image.height } : {}),
         });
-        placeholders.push(`￼${id}￼`);
+        if (!isInline) placeholders.push(`${INLINE_IMAGE_MARKER}${id}${INLINE_IMAGE_MARKER}`);
       }
       const richText = [opts.text.trim() ? opts.text : '', placeholders.join('\n')]
         .filter(part => part.length > 0)
@@ -802,6 +1064,9 @@ export class ImUserBridgeEngine {
           replyToMessageId: opts.replyToMessageId,
           text: richText,
           mentions: opts.mentions,
+          editorType,
+          ...(title ? { title } : {}),
+          emojis: opts.emojis,
           images: imageReferences,
           clientId: this.deriveClientId(opts.clientIdSeed, 'rich-message'),
         }),
@@ -841,6 +1106,10 @@ export class ImUserBridgeEngine {
     if (typeof req.text !== 'string') {
       throw new BridgeProtocolError(400, 'invalid_request', 'text must be a string');
     }
+    const editorType = validateEditorType(req.editorType);
+    const title = validateTitle(req.title);
+    const explicitMentions = validateAndFilterMentions(req.mentions, req.text);
+    const emojis = validateAndFilterEmojis(req.emojis, req.text);
     const attachments = validateImUserBridgeAttachments(req.attachments, this.registry);
     if (attachments.length === 0 && !req.text.trim()) {
       throw new BridgeProtocolError(
@@ -914,13 +1183,15 @@ export class ImUserBridgeEngine {
         resolvedReplyToId = foundReplyTo;
       }
 
-      const { text: finalText, mentions } = await this.buildMentionsAndText({
-        feedId: chatInfo.feedId,
-        chatInfo,
-        chatType: req.chatType,
-        mentionBot: req.mentionBot,
-        text: req.text,
-      });
+      const { text: finalText, mentions } = explicitMentions !== undefined
+        ? { text: req.text, mentions: explicitMentions }
+        : await this.buildMentionsAndText({
+            feedId: chatInfo.feedId,
+            chatInfo,
+            chatType: req.chatType,
+            mentionBot: req.mentionBot,
+            text: req.text,
+          });
 
       const { primary: sendResult, all: allSendResults } = await this.mapUpstreamErrors(() =>
         this.sendResolvedContent({
@@ -931,6 +1202,9 @@ export class ImUserBridgeEngine {
           replyToMessageId: resolvedReplyToId,
           text: finalText,
           mentions,
+          editorType,
+          title,
+          emojis,
           attachments,
           clientIdSeed,
         }),

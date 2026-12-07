@@ -14,6 +14,7 @@ import { BridgeProtocolError } from './errors.ts';
 const MIME_RE =
   /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 const UNSAFE_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f\x7f]/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function isBase64Char(code: number): boolean {
   return (
@@ -46,6 +47,7 @@ export interface ValidatedImUserBridgeAttachment {
   bytes: Buffer;
   width?: number;
   height?: number;
+  inlineId?: string;
 }
 
 function invalid(code: string, message: string): never {
@@ -155,6 +157,7 @@ export function validateImUserBridgeAttachments(
   }
 
   const result: ValidatedImUserBridgeAttachment[] = [];
+  const inlineIds = new Set<string>();
   let totalBytes = 0;
   for (let index = 0; index < raw.length; index++) {
     const candidate: unknown = raw[index];
@@ -176,6 +179,28 @@ export function validateImUserBridgeAttachments(
     const height = validateDimension(attachment.height, 'height', index);
     const { dataBase64, bytes } = decodeBase64(attachment.dataBase64, maxBytes, index);
     registry?.register(dataBase64);
+
+    let inlineId: string | undefined;
+    if (attachment.inlineId !== undefined) {
+      if (
+        kind !== 'image' ||
+        typeof attachment.inlineId !== 'string' ||
+        !UUID_RE.test(attachment.inlineId)
+      ) {
+        return invalid(
+          'invalid_attachment_inline_id',
+          `Attachment ${index + 1} inlineId must be a valid UUID on an image.`,
+        );
+      }
+      inlineId = attachment.inlineId;
+      if (inlineIds.has(inlineId)) {
+        return invalid(
+          'invalid_attachment_inline_id',
+          `Attachment ${index + 1} inlineId must be unique within the request.`,
+        );
+      }
+      inlineIds.add(inlineId);
+    }
 
     if (attachment.size !== undefined) {
       if (
@@ -207,6 +232,7 @@ export function validateImUserBridgeAttachments(
       bytes,
       ...(width !== undefined ? { width } : {}),
       ...(height !== undefined ? { height } : {}),
+      ...(inlineId !== undefined ? { inlineId } : {}),
     });
   }
   return result;
