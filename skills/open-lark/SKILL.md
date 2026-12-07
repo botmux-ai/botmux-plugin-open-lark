@@ -23,7 +23,7 @@ Use the `open-lark` MCP server to read messages and threads, search indexed cont
 - `open_lark_list_messages` — Read recent messages with legacy cursor or `beforePosition` pagination; never marks messages read.
 - `open_lark_list_members` — List conversation members and bot/user numeric IDs.
 - `open_lark_get_message` — Read one message detail after safe numeric/`om_...` resolution.
-- `open_lark_get_thread` — Read the thread message flow containing a message; never changes thread read position.
+- `open_lark_get_thread` — Read the thread message flow containing a message with `beforePosition` + `limit` pagination; never changes thread read position.
 - `open_lark_get_message_context` — Read bounded context around a message.
 - `open_lark_send_message` — Send a top-level message, thread reply, or single-message quote. Supports `mentionBot`, `clientRequestId`, `replyToMessageId` / `replyToAnchor`, and image/file attachments.
 - `open_lark_add_reaction` — Add an emoji reaction after user approval.
@@ -58,7 +58,7 @@ Use the `open-lark` MCP server to read messages and threads, search indexed cont
 - `open_lark_search_mail` — Search mail.
 - `open_lark_get_mail_thread` — Read one mail thread.
 - `open_lark_get_mail_message` — Read one mail message.
-- `open_lark_create_mail_draft` — Create a draft only with `to` / `cc` / `bcc` as `{ address, name? }` objects; requires `confirm: true`. This tool **cannot send or deliver mail**.
+- `open_lark_create_mail_draft` — Create a draft only with `to` / `cc` / `bcc` as `{ address, name? }` objects. Direct `html` is preserved; otherwise `text` is HTML-escaped and its line breaks are mapped into `html`. Requires `confirm: true`. This tool **cannot send or deliver mail**.
 
 ### Todos
 
@@ -66,7 +66,7 @@ Use the `open-lark` MCP server to read messages and threads, search indexed cont
 - `open_lark_search_todos` — Search todos.
 - `open_lark_get_todo` — Read one todo detail by GUID.
 - `open_lark_create_todo` — Create with required `summary` and optional `description`, ISO `dueAt`, and numeric `assigneeIds`; requires `confirm: true` after user approval.
-- `open_lark_complete_todo` — Complete with `{ completed, scope }` (`scope`: `all`, `self`, or `assignee`); requires `confirm: true` after user approval.
+- `open_lark_complete_todo` — Complete with `{ completed, scope }` (`scope`: `all`, `self`, or `assignee`); `scope: "assignee"` also requires numeric `assigneeId`. Requires `confirm: true` after user approval.
 
 ## Attachments
 

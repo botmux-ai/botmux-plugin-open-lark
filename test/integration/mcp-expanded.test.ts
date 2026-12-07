@@ -91,6 +91,13 @@ describe('expanded Open Lark stdio MCP tools', () => {
       assert.equal(properties.confirm?.const, true);
     }
 
+    const threadSchema = MCP_TOOLS.find(tool => tool.name === 'open_lark_get_thread')!;
+    const threadProperties = threadSchema.inputSchema.properties as Record<string, unknown>;
+    assert.ok(Object.hasOwn(threadProperties, 'beforePosition'));
+    assert.equal(Object.hasOwn(threadProperties, 'cursor'), false);
+    const completeSchema = MCP_TOOLS.find(tool => tool.name === 'open_lark_complete_todo')!;
+    assert.ok(Object.hasOwn(completeSchema.inputSchema.properties as Record<string, unknown>, 'assigneeId'));
+
     const packageJson = JSON.parse(
       await fsp.readFile(resolve(import.meta.dirname, '..', '..', 'package.json'), 'utf8'),
     ) as { version: string };
@@ -113,7 +120,7 @@ describe('expanded Open Lark stdio MCP tools', () => {
     }> = [
       { name: 'open_lark_list_conversations', args: {}, method: 'GET', path: '/agent/v1/conversations' },
       { name: 'open_lark_get_message', args: { messageId: ROOT_ID }, method: 'GET', path: `/agent/v1/messages/${ROOT_ID}` },
-      { name: 'open_lark_get_thread', args: { messageId: ROOT_ID }, method: 'GET', path: `/agent/v1/messages/${ROOT_ID}/thread` },
+      { name: 'open_lark_get_thread', args: { messageId: ROOT_ID, beforePosition: '41', limit: 25 }, method: 'GET', path: `/agent/v1/messages/${ROOT_ID}/thread` },
       { name: 'open_lark_get_message_context', args: { messageId: ROOT_ID, before: 2, after: 2 }, method: 'GET', path: `/agent/v1/messages/${ROOT_ID}/context` },
       { name: 'open_lark_remove_reaction', args: { messageId: ROOT_ID, emoji: 'OK', confirm: true }, method: 'DELETE', path: `/agent/v1/messages/${ROOT_ID}/reactions/OK` },
       { name: 'open_lark_search', args: { query: 'release plan' }, method: 'GET', path: '/agent/v1/search' },
@@ -179,7 +186,7 @@ describe('expanded Open Lark stdio MCP tools', () => {
       to: [{ address: 'recipient@example.invalid', name: 'Recipient' }],
       cc: [{ address: 'copy@example.invalid' }],
       subject: 'Draft only',
-      text: 'Draft body',
+      html: 'Draft body',
     });
     assert.deepEqual(requestFor('POST', '/agent/v1/documents/comments')?.body, {
       url: DOCUMENT_URL,
@@ -204,6 +211,10 @@ describe('expanded Open Lark stdio MCP tools', () => {
     assert.deepEqual(requestFor('POST', '/agent/v1/todos/todo_1/complete')?.body, {
       completed: true,
       scope: 'self',
+    });
+    assert.deepEqual(requestFor('GET', `/agent/v1/messages/${ROOT_ID}/thread`)?.query, {
+      beforePosition: '41',
+      limit: '25',
     });
     assert.deepEqual(requestFor('GET', '/agent/v1/calendar/week')?.query, {
       start: '2026-01-05',
@@ -319,6 +330,64 @@ describe('expanded Open Lark stdio MCP tools', () => {
       assert.equal(mock.requests.length, beforeCount, `${testCase.name} must fail before upstream I/O`);
       assert.ok(!mock.requests.some(request => request.pathname === testCase.path));
     }
+  });
+
+  it('maps plain-text draft bodies to escaped html with line breaks and passes direct html through unchanged', async () => {
+    mock.setResponse('POST', '/agent/v1/mail/drafts', { ok: true, draftId: 'draft_1' });
+    const textResult = await executeMcpTool('open_lark_create_mail_draft', {
+      to: [{ address: 'recipient@example.invalid' }],
+      subject: 'Escaped text',
+      text: '  <b>first</b> & "second"\r\nThird \'quote\'\n',
+      confirm: true,
+    }, { pluginHome: tmp });
+    assert.equal(textResult.isError, undefined, textOf(textResult));
+    const textRequest = mock.requests.find(request => request.pathname === '/agent/v1/mail/drafts');
+    assert.ok(textRequest);
+    const textBody = textRequest.body as Record<string, unknown>;
+    assert.equal(
+      textBody.html,
+      '  &lt;b&gt;first&lt;/b&gt; &amp; &quot;second&quot;<br>Third &#39;quote&#39;<br>',
+    );
+    assert.equal(Object.hasOwn(textBody, 'text'), false);
+
+    const rawHtml = '  <p>Keep &amp; intact</p>\n';
+    const htmlResult = await executeMcpTool('open_lark_create_mail_draft', {
+      to: [{ address: 'recipient@example.invalid' }],
+      subject: 'Direct html',
+      text: 'Ignored when html is explicit',
+      html: rawHtml,
+      confirm: true,
+    }, { pluginHome: tmp });
+    assert.equal(htmlResult.isError, undefined, textOf(htmlResult));
+    const requests = mock.requests.filter(request => request.pathname === '/agent/v1/mail/drafts');
+    const htmlBody = requests[1]?.body as Record<string, unknown>;
+    assert.equal(htmlBody.html, rawHtml);
+    assert.equal(Object.hasOwn(htmlBody, 'text'), false);
+  });
+
+  it('requires assigneeId for assignee-scope todo completion and forwards it when present', async () => {
+    const missing = await executeMcpTool('open_lark_complete_todo', {
+      guid: 'todo_1',
+      scope: 'assignee',
+      confirm: true,
+    }, { pluginHome: tmp });
+    assert.equal(missing.isError, true);
+    assert.ok(textOf(missing).includes('assigneeId'));
+    assert.equal(mock.requests.length, 0);
+
+    mock.setResponse('POST', '/agent/v1/todos/todo_1/complete', { ok: true });
+    const completed = await executeMcpTool('open_lark_complete_todo', {
+      guid: 'todo_1',
+      scope: 'assignee',
+      assigneeId: '7001',
+      confirm: true,
+    }, { pluginHome: tmp });
+    assert.equal(completed.isError, undefined, textOf(completed));
+    assert.deepEqual(mock.requests[0]?.body, {
+      completed: true,
+      scope: 'assignee',
+      assigneeId: '7001',
+    });
   });
 
   it('truncates large successful responses while preserving valid JSON and redaction', async () => {

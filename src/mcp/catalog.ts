@@ -148,6 +148,19 @@ function optionalString(
   return requiredString(args, key, opts);
 }
 
+function optionalRawString(
+  args: JsonObject,
+  key: string,
+  opts?: { maxLength?: number },
+): string | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > (opts?.maxLength ?? 16_384)) {
+    throw new BridgeProtocolError(400, 'invalid_tool_arguments', `${key} is invalid.`);
+  }
+  return value;
+}
+
 function optionalInteger(
   args: JsonObject,
   key: string,
@@ -313,6 +326,17 @@ function mailRecipients(
   });
 }
 
+function plainTextToHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n/g, '<br>');
+}
+
 function anchorFrom(args: JsonObject): MessageAnchor | undefined {
   const raw = args.messageAnchor;
   if (raw === undefined) return undefined;
@@ -388,12 +412,16 @@ const tools: AdditionalMcpTool[] = [
   readTool(
     'open_lark_get_thread',
     'Read the message flow of the thread containing a message; never updates thread read position.',
-    objectSchema({ ...MESSAGE_RESOLUTION_PROPERTIES, ...CURSOR_PROPERTIES }, ['messageId']),
+    objectSchema({
+      ...MESSAGE_RESOLUTION_PROPERTIES,
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+      beforePosition: { type: 'string', description: 'Return thread messages before this position.' },
+    }, ['messageId']),
     async context => context.client.apiGet({
       path: `${apiPath('/agent/v1/messages/', await resolveMessageId(context))}/thread`,
       query: {
         limit: optionalInteger(context.args, 'limit', 1, 100, 50),
-        cursor: optionalString(context.args, 'cursor'),
+        beforePosition: optionalString(context.args, 'beforePosition'),
       },
     }),
   ),
@@ -732,22 +760,28 @@ const tools: AdditionalMcpTool[] = [
       threadId: { type: 'string' },
     },
     ['to', 'subject'],
-    async ({ client, args }) => client.apiPost({
-      path: '/agent/v1/mail/drafts',
-      body: {
-        to: mailRecipients(args, 'to', { required: true }),
-        cc: mailRecipients(args, 'cc'),
-        bcc: mailRecipients(args, 'bcc'),
-        subject: requiredString(args, 'subject', {
-          allowEmpty: true,
-          maxLength: 998,
-          rejectControls: true,
-        }),
-        text: optionalString(args, 'text', { allowEmpty: true, maxLength: 262_144 }),
-        html: optionalString(args, 'html', { allowEmpty: true, maxLength: 262_144 }),
-        threadId: optionalString(args, 'threadId'),
-      },
-    }),
+    async ({ client, args }) => {
+      const htmlInput = optionalRawString(args, 'html', { maxLength: 262_144 });
+      const textInput = optionalRawString(args, 'text', { maxLength: 262_144 });
+      const html = htmlInput !== undefined
+        ? htmlInput
+        : textInput !== undefined ? plainTextToHtml(textInput) : undefined;
+      return client.apiPost({
+        path: '/agent/v1/mail/drafts',
+        body: {
+          to: mailRecipients(args, 'to', { required: true }),
+          cc: mailRecipients(args, 'cc'),
+          bcc: mailRecipients(args, 'bcc'),
+          subject: requiredString(args, 'subject', {
+            allowEmpty: true,
+            maxLength: 998,
+            rejectControls: true,
+          }),
+          html,
+          threadId: optionalString(args, 'threadId'),
+        },
+      });
+    },
   ),
   readTool(
     'open_lark_list_todos',
@@ -810,6 +844,11 @@ const tools: AdditionalMcpTool[] = [
       guid: { type: 'string', minLength: 1 },
       completed: { type: 'boolean', default: true },
       scope: { type: 'string', enum: ['all', 'self', 'assignee'], default: 'all' },
+      assigneeId: {
+        type: 'string',
+        pattern: '^\\d+$',
+        description: 'Required numeric assignee ID when scope is "assignee".',
+      },
     },
     ['guid'],
     async ({ client, args }) => {
@@ -817,9 +856,24 @@ const tools: AdditionalMcpTool[] = [
       if (scope !== 'all' && scope !== 'self' && scope !== 'assignee') {
         throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'scope must be all, self, or assignee.');
       }
+      const assigneeId = optionalString(args, 'assigneeId');
+      if (assigneeId !== undefined && !/^\d+$/.test(assigneeId)) {
+        throw new BridgeProtocolError(400, 'invalid_tool_arguments', 'assigneeId must be a numeric ID.');
+      }
+      if (scope === 'assignee' && !assigneeId) {
+        throw new BridgeProtocolError(
+          400,
+          'invalid_tool_arguments',
+          'assigneeId is required when scope is "assignee".',
+        );
+      }
       return client.apiPost({
         path: `${apiPath('/agent/v1/todos/', requiredString(args, 'guid'))}/complete`,
-        body: { completed: optionalBoolean(args, 'completed') ?? true, scope },
+        body: {
+          completed: optionalBoolean(args, 'completed') ?? true,
+          scope,
+          ...(assigneeId ? { assigneeId } : {}),
+        },
       });
     },
   ),

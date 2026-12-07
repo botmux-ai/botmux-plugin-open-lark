@@ -297,15 +297,28 @@ export class MockOpenLarkServer {
       }
     }
 
+    if (method === 'GET' && /^\/agent\/v1\/messages\/[^/]+\/thread$/.test(pathname)) {
+      if (
+        !hasOnlyKeys(query, ['beforePosition', 'limit']) ||
+        !/^\d+$/.test(query.limit ?? '') ||
+        Number(query.limit) < 1 ||
+        Number(query.limit) > 100 ||
+        (query.beforePosition !== undefined && !/^\d+$/.test(query.beforePosition))
+      ) {
+        return fail('INVALID_THREAD_QUERY', 'thread reads accept beforePosition and a bounded limit');
+      }
+    }
+
     if (method === 'POST' && pathname === '/agent/v1/mail/drafts') {
       if (
         !body ||
-        !hasOnlyKeys(body, ['to', 'cc', 'bcc', 'subject', 'text', 'html', 'threadId']) ||
+        !hasOnlyKeys(body, ['to', 'cc', 'bcc', 'subject', 'html', 'threadId']) ||
         !validRecipients(body.to, true) ||
         (body.cc !== undefined && !validRecipients(body.cc, false)) ||
-        (body.bcc !== undefined && !validRecipients(body.bcc, false))
+        (body.bcc !== undefined && !validRecipients(body.bcc, false)) ||
+        (body.html !== undefined && (typeof body.html !== 'string' || body.html.length > 262_144))
       ) {
-        return fail('INVALID_MAIL_DRAFT', 'mail recipients must be {address,name?} objects');
+        return fail('INVALID_MAIL_DRAFT', 'mail drafts accept recipients, subject, html, and threadId only');
       }
     }
 
@@ -408,11 +421,14 @@ export class MockOpenLarkServer {
     if (method === 'POST' && /^\/agent\/v1\/todos\/[^/]+\/complete$/.test(pathname)) {
       if (
         !body ||
-        !hasOnlyKeys(body, ['completed', 'scope']) ||
+        !hasOnlyKeys(body, ['completed', 'scope', 'assigneeId']) ||
         typeof body.completed !== 'boolean' ||
-        (body.scope !== 'all' && body.scope !== 'self' && body.scope !== 'assignee')
+        (body.scope !== 'all' && body.scope !== 'self' && body.scope !== 'assignee') ||
+        (body.assigneeId !== undefined &&
+          (typeof body.assigneeId !== 'string' || !/^\d+$/.test(body.assigneeId))) ||
+        (body.scope === 'assignee' && typeof body.assigneeId !== 'string')
       ) {
-        return fail('INVALID_TODO_COMPLETE', 'todo completion requires {completed,scope}');
+        return fail('INVALID_TODO_COMPLETE', 'assignee scope requires a numeric assigneeId');
       }
     }
 
