@@ -6,6 +6,19 @@ export const DEFAULT_SERVICE_PORT = 18950;
 export const IM_USER_BRIDGE_SCHEMA_VERSION = 1;
 export const IM_USER_BRIDGE_PLATFORMS = ['lark'] as const;
 export const IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as const;
+export const IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
+export const IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
+export const IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const IM_USER_BRIDGE_FEATURES = {
+  image: true,
+  file: true,
+  quote: true,
+  react: true,
+  maxImageBytes: IM_USER_BRIDGE_MAX_IMAGE_BYTES,
+  maxFileBytes: IM_USER_BRIDGE_MAX_FILE_BYTES,
+  maxAttachments: IM_USER_BRIDGE_MAX_ATTACHMENTS,
+} as const;
 export const IM_USER_BRIDGE_ENDPOINTS = {
   status: '/botmux/im-user-bridge/status',
   send: '/botmux/im-user-bridge/send',
@@ -81,6 +94,15 @@ export interface ImUserBridgeStatusResponse {
   user: BridgeUserInfo | null;
   capabilities: ImUserBridgeCapability[];
   detail: string;
+  features?: {
+    image: true;
+    file: true;
+    quote: true;
+    react: true;
+    maxImageBytes: number;
+    maxFileBytes: number;
+    maxAttachments: number;
+  };
 }
 
 export interface MessageAnchor {
@@ -105,6 +127,16 @@ export interface MentionBotConfig {
   isDirectMessage?: boolean;
 }
 
+export interface ImUserBridgeAttachment {
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  size?: number;
+  width?: number;
+  height?: number;
+}
+
 export interface ImUserBridgeSendRequest {
   platform?: string;
   sessionId?: string;
@@ -117,6 +149,7 @@ export interface ImUserBridgeSendRequest {
   replyToAnchor?: MessageAnchor;
   text: string;
   mentionBot?: MentionBotConfig;
+  attachments?: ImUserBridgeAttachment[];
   clientRequestId?: string;
 }
 
@@ -127,6 +160,7 @@ export interface ImUserBridgeSendResponse {
   openMessageId?: string;
   senderName?: string;
   sentAt: number;
+  extraMessageIds?: string[];
   deduplicated?: boolean;
 }
 
@@ -162,6 +196,7 @@ export interface OpenLarkMention {
 
 export interface OpenLarkMessageItem {
   messageId: string;
+  feedId?: string;
   openMessageId?: string;
   createTimeMs?: number;
   senderName?: string;

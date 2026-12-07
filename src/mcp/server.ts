@@ -1,21 +1,36 @@
 import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
-import { resolve as resolvePath } from 'node:path';
+import { basename, isAbsolute, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ImUserBridgeReactRequest, ImUserBridgeSendRequest } from '../types.ts';
-import { PACKAGE_NAME } from '../types.ts';
+import packageJson from '../../package.json' with { type: 'json' };
+import type {
+  ImUserBridgeAttachment,
+  ImUserBridgeReactRequest,
+  ImUserBridgeSendRequest,
+} from '../types.ts';
+import {
+  IM_USER_BRIDGE_MAX_ATTACHMENTS,
+  IM_USER_BRIDGE_MAX_FILE_BYTES,
+  IM_USER_BRIDGE_MAX_IMAGE_BYTES,
+  PACKAGE_NAME,
+} from '../types.ts';
 import { loadPluginSettings, resolvePluginHome } from '../config/store.ts';
 import { registerSettingsSecrets } from '../config/schema.ts';
 import { PersistentIdCache } from '../state/cache.ts';
 import { ImUserBridgeEngine } from '../bridge/engine.ts';
 import { OpenLarkClient } from '../openlark/client.ts';
 import { SecretRegistry, formatSafeError } from '../security/redact.ts';
+import { readSecureFile } from '../security/fs.ts';
+import {
+  ADDITIONAL_MCP_TOOLS,
+  ADDITIONAL_MCP_TOOL_MAP,
+  type McpToolDefinition,
+} from './catalog.ts';
 
-export interface McpToolDefinition {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
+export type { McpToolDefinition } from './catalog.ts';
+
+const MAX_MCP_OUTPUT_BYTES = 64 * 1024;
+const MAX_MCP_ERROR_BYTES = 8 * 1024;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -52,7 +67,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         chatId: { type: 'string', minLength: 1, description: 'Lark oc_... openChatId or numeric feedId.' },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
-        cursor: { type: 'string', description: 'Optional pagination cursor.' },
+        cursor: { type: 'string', description: 'Optional legacy pagination cursor.' },
+        beforePosition: { type: 'string', description: 'Optional Open Lark older-message position cursor.' },
       },
       required: ['chatId'],
       additionalProperties: false,
@@ -81,7 +97,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         chatId: { type: 'string', minLength: 1, description: 'Lark oc_... openChatId or numeric feedId.' },
         scope: { type: 'string', enum: ['chat', 'thread'], description: 'Top-level chat or thread reply.' },
-        text: { type: 'string', minLength: 1, description: 'Message text to send.' },
+        text: { type: 'string', description: 'Message text; may be empty when attachments are present.' },
         rootMessageId: {
           type: 'string',
           description: 'Required when scope="thread": om_... or numeric thread root message ID.',
@@ -93,6 +109,33 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
             createTimeMs: { type: ['number', 'string'] },
             senderName: { type: 'string' },
             textSnippet: { type: 'string' },
+          },
+        },
+        replyToMessageId: {
+          type: 'string',
+          description: 'Optional single message to quote; uses the direct/thread replies route.',
+        },
+        replyToAnchor: {
+          type: 'object',
+          description: 'Optional high-confidence anchor for replyToMessageId resolution.',
+        },
+        attachments: {
+          type: 'array',
+          maxItems: IM_USER_BRIDGE_MAX_ATTACHMENTS,
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['image', 'file'] },
+              name: { type: 'string', description: 'Safe filename; inferred from path when omitted.' },
+              mimeType: { type: 'string' },
+              dataBase64: { type: 'string', description: 'Canonical base64 without a data: prefix.' },
+              path: { type: 'string', description: 'Absolute local regular-file path; mutually exclusive with dataBase64.' },
+              size: { type: 'integer', minimum: 0 },
+              width: { type: 'integer', minimum: 1, maximum: 100000 },
+              height: { type: 'integer', minimum: 1, maximum: 100000 },
+            },
+            required: ['kind', 'mimeType'],
+            additionalProperties: false,
           },
         },
         mentionBot: {
@@ -133,11 +176,110 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  ...ADDITIONAL_MCP_TOOLS,
 ];
 
 export interface McpToolCallResult {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
+}
+
+function formatMcpOutput(value: unknown, registry: SecretRegistry): string {
+  const serialized = JSON.stringify(registry.redactUnknown(value) ?? null, null, 2);
+  if (Buffer.byteLength(serialized, 'utf8') <= MAX_MCP_OUTPUT_BYTES) return serialized;
+
+  const originalBytes = Buffer.byteLength(serialized, 'utf8');
+  let low = 0;
+  let high = Math.min(serialized.length, MAX_MCP_OUTPUT_BYTES);
+  let best = '';
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = JSON.stringify({
+      truncated: true,
+      originalBytes,
+      preview: `${serialized.slice(0, middle)}\n...[truncated]`,
+    }, null, 2);
+    if (Buffer.byteLength(candidate, 'utf8') <= MAX_MCP_OUTPUT_BYTES) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return best || JSON.stringify({ truncated: true, originalBytes, preview: '' });
+}
+
+function mcpSuccess(value: unknown, registry: SecretRegistry): McpToolCallResult {
+  return { content: [{ type: 'text', text: formatMcpOutput(value, registry) }] };
+}
+
+function safeMcpError(err: unknown, registry: SecretRegistry): string {
+  const message = formatSafeError(err, registry);
+  if (Buffer.byteLength(message, 'utf8') <= MAX_MCP_ERROR_BYTES) return message;
+  let end = Math.min(message.length, MAX_MCP_ERROR_BYTES);
+  while (end > 0 && Buffer.byteLength(`${message.slice(0, end)}...[truncated]`, 'utf8') > MAX_MCP_ERROR_BYTES) {
+    end = Math.floor(end / 2);
+  }
+  return `${message.slice(0, end)}...[truncated]`;
+}
+
+async function loadMcpAttachments(raw: unknown): Promise<ImUserBridgeAttachment[] | undefined> {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > IM_USER_BRIDGE_MAX_ATTACHMENTS) {
+    throw new Error(`attachments must be an array with at most ${IM_USER_BRIDGE_MAX_ATTACHMENTS} items.`);
+  }
+  const loaded: ImUserBridgeAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('Each attachment must be an object.');
+    }
+    const candidate = item as Record<string, unknown>;
+    const kind = candidate.kind;
+    if (kind !== 'image' && kind !== 'file') throw new Error('Attachment kind must be image or file.');
+    if (typeof candidate.mimeType !== 'string') throw new Error('Attachment mimeType is required.');
+    const hasPath = candidate.path !== undefined;
+    const hasBase64 = candidate.dataBase64 !== undefined;
+    if (hasPath === hasBase64) {
+      throw new Error('Provide exactly one of attachment path or dataBase64.');
+    }
+    let dataBase64: string;
+    let name: string;
+    let size = candidate.size;
+    if (hasPath) {
+      if (
+        typeof candidate.path !== 'string' ||
+        !isAbsolute(candidate.path) ||
+        candidate.path.length > 4_096 ||
+        candidate.path.includes('\0')
+      ) {
+        throw new Error('Attachment path must be a bounded absolute local path.');
+      }
+      const filePath = resolvePath(candidate.path);
+      const bytes = await readSecureFile(filePath, {
+        maxBytes: kind === 'image' ? IM_USER_BRIDGE_MAX_IMAGE_BYTES : IM_USER_BRIDGE_MAX_FILE_BYTES,
+        rejectHardlinks: true,
+      });
+      dataBase64 = bytes.toString('base64');
+      name = typeof candidate.name === 'string' ? candidate.name : basename(filePath);
+      size = bytes.length;
+    } else {
+      if (typeof candidate.dataBase64 !== 'string' || typeof candidate.name !== 'string') {
+        throw new Error('Base64 attachments require string dataBase64 and name fields.');
+      }
+      dataBase64 = candidate.dataBase64;
+      name = candidate.name;
+    }
+    loaded.push({
+      kind,
+      name,
+      mimeType: candidate.mimeType,
+      dataBase64,
+      ...(typeof size === 'number' ? { size } : {}),
+      ...(typeof candidate.width === 'number' ? { width: candidate.width } : {}),
+      ...(typeof candidate.height === 'number' ? { height: candidate.height } : {}),
+    });
+  }
+  return loaded;
 }
 
 export async function executeMcpTool(
@@ -161,94 +303,60 @@ export async function executeMcpTool(
       idCache,
       registry,
     });
+    const client = settings.token
+      ? new OpenLarkClient({
+          baseUrl: settings.config.openLark.baseUrl,
+          token: settings.token,
+          accountIndex: settings.config.openLark.accountIndex,
+          registry,
+        })
+      : null;
+    const requireClient = (): OpenLarkClient => {
+      if (!client) throw new Error('Open Lark Agent Token is not configured.');
+      return client;
+    };
 
     if (name === 'open_lark_status') {
       const status = await engine.getStatus({ bypassCache: args.fresh === true });
-      return {
-        content: [{ type: 'text', text: JSON.stringify(registry.redactUnknown(status), null, 2) }],
-      };
+      return mcpSuccess(status, registry);
     }
 
     if (name === 'open_lark_resolve_chat') {
       const chatId = typeof args.chatId === 'string' ? args.chatId : '';
       const info = await engine.resolveConversation(chatId);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(info, null, 2) }],
-      };
+      return mcpSuccess(info, registry);
     }
 
     if (name === 'open_lark_list_messages') {
-      if (!settings.token) {
-        throw new Error('Open Lark Agent Token is not configured.');
-      }
       const chatId = typeof args.chatId === 'string' ? args.chatId : '';
       const conv = await engine.resolveConversation(chatId);
-      const client = new OpenLarkClient({
-        baseUrl: settings.config.openLark.baseUrl,
-        token: settings.token,
-        accountIndex: settings.config.openLark.accountIndex,
-        registry,
-      });
+      const client = requireClient();
       const limit =
         typeof args.limit === 'number' && Number.isInteger(args.limit)
           ? Math.max(1, Math.min(100, args.limit))
           : 20;
       const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+      const beforePosition = typeof args.beforePosition === 'string' ? args.beforePosition : undefined;
       const listed = await client.listMessages(conv.feedId, {
-        tail: !cursor,
+        tail: !cursor && !beforePosition,
         limit,
         cursor,
+        beforePosition,
       });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              registry.redactUnknown({
-                feedId: conv.feedId,
-                ...listed,
-              }),
-              null,
-              2,
-            ),
-          },
-        ],
-      };
+      return mcpSuccess({ feedId: conv.feedId, ...listed }, registry);
     }
 
     if (name === 'open_lark_list_members') {
-      if (!settings.token) {
-        throw new Error('Open Lark Agent Token is not configured.');
-      }
       const chatId = typeof args.chatId === 'string' ? args.chatId : '';
       const conv = await engine.resolveConversation(chatId);
-      const client = new OpenLarkClient({
-        baseUrl: settings.config.openLark.baseUrl,
-        token: settings.token,
-        accountIndex: settings.config.openLark.accountIndex,
-        registry,
-      });
+      const client = requireClient();
       const limit =
         typeof args.limit === 'number' && Number.isInteger(args.limit)
           ? Math.max(1, Math.min(100, args.limit))
           : 50;
       const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
       const listed = await client.listMembers(conv.feedId, { limit, cursor });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              registry.redactUnknown({
-                feedId: conv.feedId,
-                ...listed,
-              }),
-              null,
-              2,
-            ),
-          },
-        ],
-      };
+      return mcpSuccess({ feedId: conv.feedId, ...listed }, registry);
     }
 
     if (name === 'open_lark_send_message') {
@@ -261,6 +369,13 @@ export async function executeMcpTool(
         ...(args.rootMessageAnchor && typeof args.rootMessageAnchor === 'object'
           ? { rootMessageAnchor: args.rootMessageAnchor as ImUserBridgeSendRequest['rootMessageAnchor'] }
           : {}),
+        ...(typeof args.replyToMessageId === 'string' ? { replyToMessageId: args.replyToMessageId } : {}),
+        ...(args.replyToAnchor && typeof args.replyToAnchor === 'object'
+          ? { replyToAnchor: args.replyToAnchor as ImUserBridgeSendRequest['replyToAnchor'] }
+          : {}),
+        ...(args.attachments !== undefined
+          ? { attachments: await loadMcpAttachments(args.attachments) }
+          : {}),
         ...(args.mentionBot && typeof args.mentionBot === 'object'
           ? { mentionBot: args.mentionBot as ImUserBridgeSendRequest['mentionBot'] }
           : {}),
@@ -268,14 +383,13 @@ export async function executeMcpTool(
           ? { clientRequestId: args.clientRequestId }
           : {}),
       });
-      return {
-        content: [{ type: 'text', text: JSON.stringify(registry.redactUnknown(result), null, 2) }],
-      };
+      return mcpSuccess(result, registry);
     }
 
     if (name === 'open_lark_add_reaction') {
       const result = await engine.react({
         platform: 'lark',
+        action: 'add',
         messageId: String(args.messageId ?? ''),
         emoji: String(args.emoji ?? ''),
         ...(typeof args.chatId === 'string' ? { chatId: args.chatId } : {}),
@@ -283,9 +397,17 @@ export async function executeMcpTool(
           ? { messageAnchor: args.messageAnchor as ImUserBridgeReactRequest['messageAnchor'] }
           : {}),
       });
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
+      return mcpSuccess(result, registry);
+    }
+
+    const additionalTool = ADDITIONAL_MCP_TOOL_MAP.get(name);
+    if (additionalTool) {
+      const result = await additionalTool.execute({
+        args,
+        client: requireClient(),
+        engine,
+      });
+      return mcpSuccess(result, registry);
     }
 
     return {
@@ -295,7 +417,7 @@ export async function executeMcpTool(
   } catch (err) {
     return {
       isError: true,
-      content: [{ type: 'text', text: formatSafeError(err, registry) }],
+      content: [{ type: 'text', text: safeMcpError(err, registry) }],
     };
   }
 }
@@ -329,7 +451,7 @@ export async function handleJsonRpcMessage(
         },
         serverInfo: {
           name: PACKAGE_NAME,
-          version: '0.1.1',
+          version: packageJson.version,
         },
       },
     };

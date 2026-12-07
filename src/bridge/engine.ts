@@ -1,6 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type {
   BridgeUserInfo,
-  ImUserBridgeErrorResponse,
   ImUserBridgeReactRequest,
   ImUserBridgeReactResponse,
   ImUserBridgeSendRequest,
@@ -11,17 +11,29 @@ import type {
   MessageAnchor,
   OpenLarkConversationInfo,
   OpenLarkMemberItem,
+  OpenLarkMessageItem,
   OpenLarkMention,
 } from '../types.ts';
-import { IM_USER_BRIDGE_CAPABILITIES } from '../types.ts';
+import { IM_USER_BRIDGE_CAPABILITIES, IM_USER_BRIDGE_FEATURES } from '../types.ts';
 import {
   OpenLarkClient,
   OpenLarkHttpError,
   OpenLarkNetworkError,
+  type OpenLarkImageReference,
+  type SendMessageResult,
 } from '../openlark/client.ts';
-import { findBestAnchorMatch, isPageOlderThanAnchor } from '../openlark/anchor.ts';
+import { findBestAnchorMatch, isPageOlderThanAnchor, normalizeAnchorTimeMs } from '../openlark/anchor.ts';
 import { PersistentIdCache, makeCacheNamespaceKey } from '../state/cache.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
+import { BridgeProtocolError } from './errors.ts';
+import { deriveStableClientId } from './client-id.ts';
+import {
+  mergeMessageCandidates,
+  validateImUserBridgeAttachments,
+  type ValidatedImUserBridgeAttachment,
+} from './attachments.ts';
+
+export { BridgeProtocolError } from './errors.ts';
 
 const NUMERIC_ID_RE = /^\d+$/;
 const MAX_ANCHOR_SCAN_PAGES = 5;
@@ -32,22 +44,10 @@ const STATUS_READY_CACHE_TTL_MS = 5_000;
 const STATUS_ERROR_CACHE_TTL_MS = 2_000;
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 const MAX_IDEMPOTENCY_ENTRIES = 2_000;
-
-export class BridgeProtocolError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'BridgeProtocolError';
-    this.status = status;
-    this.code = code;
-  }
-
-  toResponse(): ImUserBridgeErrorResponse {
-    return { ok: false, code: this.code, message: this.message };
-  }
-}
+const ANCHOR_SEARCH_WINDOW_SECONDS = 5 * 60;
+const MAX_SEARCH_HYDRATIONS = 6;
+const SEARCH_REQUEST_TIMEOUT_MS = 5_000;
+const HYDRATION_REQUEST_TIMEOUT_MS = 2_000;
 
 interface CachedStatusEntry {
   value: ImUserBridgeStatusResponse;
@@ -245,6 +245,7 @@ export class ImUserBridgeEngine {
         reason: 'not_configured',
         user: null,
         capabilities: [...IM_USER_BRIDGE_CAPABILITIES],
+        features: { ...IM_USER_BRIDGE_FEATURES },
         detail: `Open Lark Agent Token is not configured for ${baseUrl}.`,
       };
       this.statusCache = { value: result, expiresAt: nowMs + STATUS_ERROR_CACHE_TTL_MS };
@@ -266,6 +267,7 @@ export class ImUserBridgeEngine {
           reason: 'auth_expired',
           user: null,
           capabilities: [...IM_USER_BRIDGE_CAPABILITIES],
+        features: { ...IM_USER_BRIDGE_FEATURES },
           detail: `Open Lark user session at ${baseUrl}${accountSuffix} is not authenticated or has expired.`,
         };
         this.statusCache = { value: result, expiresAt: nowMs + STATUS_ERROR_CACHE_TTL_MS };
@@ -285,6 +287,7 @@ export class ImUserBridgeEngine {
         reason: null,
         user: me.user,
         capabilities: [...IM_USER_BRIDGE_CAPABILITIES],
+        features: { ...IM_USER_BRIDGE_FEATURES },
         detail: this.registry.redactString(
           `Connected to Open Lark${versionStr} at ${baseUrl}${accountSuffix}`,
         ),
@@ -308,6 +311,7 @@ export class ImUserBridgeEngine {
         reason,
         user: null,
         capabilities: [...IM_USER_BRIDGE_CAPABILITIES],
+        features: { ...IM_USER_BRIDGE_FEATURES },
         detail: safeMessage,
       };
       this.statusCache = { value: result, expiresAt: nowMs + STATUS_ERROR_CACHE_TTL_MS };
@@ -395,9 +399,29 @@ export class ImUserBridgeEngine {
       return null;
     }
 
+    const matchAndCache = async (
+      candidates: readonly OpenLarkMessageItem[],
+    ): Promise<OpenLarkMessageItem | null> => {
+      const inConversation = mergeMessageCandidates(candidates).filter(
+        message => !message.feedId || message.feedId === opts.feedId,
+      );
+      const matched = findBestAnchorMatch(inConversation, {
+        openMessageId: rawId || undefined,
+        anchor: opts.anchor,
+      });
+      if (matched && rawId) {
+        await this.idCache.setMessageMapping(nsKey, rawId, {
+          messageId: matched.messageId,
+          feedId: opts.feedId,
+        });
+      }
+      return matched;
+    };
+
     const seenPageSignatures = new Set<string>();
     let cursor: string | undefined;
     let before: string | undefined;
+    let beforePosition: string | undefined;
 
     for (let page = 0; page < MAX_ANCHOR_SCAN_PAGES; page++) {
       const listed = await this.mapUpstreamErrors(() =>
@@ -406,6 +430,7 @@ export class ImUserBridgeEngine {
           limit: 100,
           cursor,
           before,
+          beforePosition,
         }),
       );
 
@@ -415,41 +440,137 @@ export class ImUserBridgeEngine {
       if (seenPageSignatures.has(sig)) break;
       seenPageSignatures.add(sig);
 
-      const matched = findBestAnchorMatch(listed.messages, {
-        openMessageId: rawId || undefined,
-        anchor: opts.anchor,
-      });
-      if (matched) {
-        if (rawId) {
-          await this.idCache.setMessageMapping(nsKey, rawId, {
-            messageId: matched.messageId,
-            feedId: opts.feedId,
-          });
-        }
-        return matched.messageId;
-      }
+      const matched = await matchAndCache(listed.messages);
+      if (matched) return matched.messageId;
 
       if (!listed.hasMore || isPageOlderThanAnchor(listed.messages, opts.anchor)) {
         break;
       }
 
-      if (listed.nextCursor) {
+      if (listed.beforePosition) {
+        beforePosition = listed.beforePosition;
+        cursor = undefined;
+        before = undefined;
+      } else if (listed.nextCursor) {
         cursor = listed.nextCursor;
         before = undefined;
+        beforePosition = undefined;
       } else if (listed.before) {
         before = listed.before;
         cursor = undefined;
+        beforePosition = undefined;
       } else {
-        // Fallback: use oldest messageId on this page as `before` cursor
+        // Bounded compatibility fallback when a server omits all cursor fields.
         const oldest = listed.messages.reduce((min, item) => {
           if (item.createTimeMs !== undefined && min.createTimeMs !== undefined) {
             return item.createTimeMs < min.createTimeMs ? item : min;
           }
           return BigInt(item.messageId) < BigInt(min.messageId) ? item : min;
         }, listed.messages[0]!);
-        before = oldest.messageId;
+        if (oldest.position !== undefined) {
+          beforePosition = String(oldest.position);
+          before = undefined;
+        } else {
+          before = oldest.messageId;
+          beforePosition = undefined;
+        }
         cursor = undefined;
       }
+    }
+
+    // Deep-history fallback uses read-only search routes only. POST /search/page is
+    // a read operation; no read-position, unread, or mark-read route is ever called.
+    const anchorTimeMs = normalizeAnchorTimeMs(opts.anchor);
+    const anchorText = (opts.anchor?.textSnippet ?? opts.anchor?.text ?? '').trim();
+    let searchCandidates: OpenLarkMessageItem[] = [];
+    const trySearch = async (search: () => Promise<OpenLarkMessageItem[]>) => {
+      try {
+        return await this.mapUpstreamErrors(search);
+      } catch (err) {
+        if (
+          err instanceof BridgeProtocolError &&
+          [400, 404, 405, 422, 501].includes(err.status)
+        ) {
+          return [];
+        }
+        throw err;
+      }
+    };
+
+    if (anchorTimeMs !== undefined) {
+      const startTime = Math.max(0, Math.floor(anchorTimeMs / 1000) - ANCHOR_SEARCH_WINDOW_SECONDS);
+      const endTime = Math.ceil(anchorTimeMs / 1000) + ANCHOR_SEARCH_WINDOW_SECONDS;
+      const found = await trySearch(() =>
+        client.searchMessagesPage(opts.feedId!, {
+          query: '',
+          startTime,
+          endTime,
+          allHistory: true,
+          limit: 50,
+          timeoutMs: SEARCH_REQUEST_TIMEOUT_MS,
+        }),
+      );
+      searchCandidates = mergeMessageCandidates(searchCandidates, found);
+      const matched = await matchAndCache(searchCandidates);
+      if (matched) return matched.messageId;
+    }
+
+    if (anchorText) {
+      const inChat = await trySearch(() =>
+        client.searchInChat(opts.feedId!, anchorText, {
+          limit: 30,
+          timeoutMs: SEARCH_REQUEST_TIMEOUT_MS,
+        }),
+      );
+      searchCandidates = mergeMessageCandidates(searchCandidates, inChat);
+      let matched = await matchAndCache(searchCandidates);
+      if (matched) return matched.messageId;
+
+      const stored = await trySearch(() =>
+        client.searchStored(opts.feedId!, anchorText, {
+          limit: 50,
+          timeoutMs: SEARCH_REQUEST_TIMEOUT_MS,
+        }),
+      );
+      searchCandidates = mergeMessageCandidates(searchCandidates, stored);
+      matched = await matchAndCache(searchCandidates);
+      if (matched) return matched.messageId;
+    }
+
+    const needsHydration = searchCandidates
+      .filter(message =>
+        Boolean(
+          (anchorText && !message.text) ||
+            (anchorTimeMs !== undefined && message.createTimeMs === undefined) ||
+            ((opts.anchor?.senderName || opts.anchor?.senderId || opts.anchor?.senderOpenId) &&
+              !message.senderName && !message.senderId && !message.senderOpenId),
+        ),
+      )
+      .sort((a, b) => {
+        if (anchorTimeMs === undefined) return 0;
+        return (
+          Math.abs((a.createTimeMs ?? anchorTimeMs) - anchorTimeMs) -
+          Math.abs((b.createTimeMs ?? anchorTimeMs) - anchorTimeMs)
+        );
+      })
+      .slice(0, MAX_SEARCH_HYDRATIONS);
+    if (needsHydration.length > 0) {
+      const hydrated = await Promise.all(
+        needsHydration.map(message =>
+          client
+            .getMessageForResolution(message.messageId, {
+              timeoutMs: HYDRATION_REQUEST_TIMEOUT_MS,
+            })
+            .catch(() => null),
+        ),
+      );
+      const matched = await matchAndCache(
+        mergeMessageCandidates(
+          searchCandidates,
+          hydrated.filter((m): m is OpenLarkMessageItem => m !== null),
+        ),
+      );
+      if (matched) return matched.messageId;
     }
 
     return null;
@@ -562,6 +683,138 @@ export class ImUserBridgeEngine {
     }
   }
 
+  private deriveClientId(seed: string, operation: string): string {
+    return deriveStableClientId(seed, operation);
+  }
+
+  private async sendRichMessage(opts: {
+    client: OpenLarkClient;
+    feedId: string;
+    scope: 'chat' | 'thread';
+    rootMessageId: string | null;
+    replyToMessageId?: string;
+    text: string;
+    mentions: OpenLarkMention[];
+    images?: OpenLarkImageReference[];
+    clientId: string;
+  }): Promise<SendMessageResult> {
+    const payload = {
+      text: opts.text,
+      mentions: opts.mentions,
+      editorType: 'rich' as const,
+      clientId: opts.clientId,
+      ...(opts.images?.length ? { images: opts.images } : {}),
+    };
+    if (opts.scope === 'thread') {
+      return opts.client.sendMessageReply(opts.replyToMessageId ?? opts.rootMessageId!, {
+        ...payload,
+        replyMode: 'thread',
+      });
+    }
+    if (opts.replyToMessageId) {
+      return opts.client.sendMessageReply(opts.replyToMessageId, {
+        ...payload,
+        replyMode: 'direct',
+      });
+    }
+    return opts.client.sendChatMessage(opts.feedId, payload);
+  }
+
+  private async sendResolvedContent(opts: {
+    client: OpenLarkClient;
+    feedId: string;
+    scope: 'chat' | 'thread';
+    rootMessageId: string | null;
+    replyToMessageId?: string;
+    text: string;
+    mentions: OpenLarkMention[];
+    attachments: ValidatedImUserBridgeAttachment[];
+    clientIdSeed: string;
+  }): Promise<{ primary: SendMessageResult; all: SendMessageResult[] }> {
+    const files = opts.attachments.filter(attachment => attachment.kind === 'file');
+    const images = opts.attachments.filter(attachment => attachment.kind === 'image');
+    const results: SendMessageResult[] = [];
+
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index]!;
+      results.push(
+        await opts.client.sendConversationFile(opts.feedId, {
+          clientId: this.deriveClientId(opts.clientIdSeed, `file-${index + 1}`),
+          name: file.name,
+          mimeType: file.mimeType,
+          bytes: file.bytes,
+          ...(opts.replyToMessageId || opts.scope === 'thread'
+            ? { replyTo: opts.replyToMessageId ?? opts.rootMessageId! }
+            : {}),
+          ...(opts.scope === 'thread' ? { threadRootId: opts.rootMessageId! } : {}),
+        }),
+      );
+    }
+
+    const hasTextOrMention = Boolean(opts.text.trim() || opts.mentions.length > 0);
+    const useDirectSingleImage = images.length === 1 && !hasTextOrMention;
+    if (useDirectSingleImage) {
+      const image = images[0]!;
+      results.push(
+        await opts.client.sendConversationImage(opts.feedId, {
+          data: image.dataBase64,
+          mimeType: image.mimeType,
+          name: image.name,
+          clientId: this.deriveClientId(opts.clientIdSeed, 'image-direct'),
+          ...(opts.replyToMessageId || opts.scope === 'thread'
+            ? { replyTo: opts.replyToMessageId ?? opts.rootMessageId! }
+            : {}),
+          ...(opts.replyToMessageId || opts.scope === 'thread'
+            ? { replyMode: opts.scope === 'thread' ? 'thread' as const : 'direct' as const }
+            : {}),
+        }),
+      );
+    } else if (images.length > 0 || hasTextOrMention) {
+      const imageReferences: OpenLarkImageReference[] = [];
+      const placeholders: string[] = [];
+      for (let index = 0; index < images.length; index++) {
+        const image = images[index]!;
+        const id = `image-${index + 1}`;
+        const key = await opts.client.uploadImage({
+          clientId: this.deriveClientId(opts.clientIdSeed, `image-upload-${index + 1}`),
+          data: image.dataBase64,
+          mimeType: image.mimeType,
+          name: image.name,
+        });
+        imageReferences.push({
+          id,
+          key,
+          name: image.name,
+          ...(image.width !== undefined ? { width: image.width } : {}),
+          ...(image.height !== undefined ? { height: image.height } : {}),
+        });
+        placeholders.push(`￼${id}￼`);
+      }
+      const richText = [opts.text.trim() ? opts.text : '', placeholders.join('\n')]
+        .filter(part => part.length > 0)
+        .join('\n');
+      results.push(
+        await this.sendRichMessage({
+          client: opts.client,
+          feedId: opts.feedId,
+          scope: opts.scope,
+          rootMessageId: opts.rootMessageId,
+          replyToMessageId: opts.replyToMessageId,
+          text: richText,
+          mentions: opts.mentions,
+          images: imageReferences,
+          clientId: this.deriveClientId(opts.clientIdSeed, 'rich-message'),
+        }),
+      );
+    }
+
+    const primary = results[0];
+    if (!primary) {
+      throw new BridgeProtocolError(400, 'invalid_request', 'No message content was supplied.');
+    }
+    return { primary, all: results };
+  }
+
   /**
    * Implements `POST /botmux/im-user-bridge/send`:
    * - Validates payload & enforces clientRequestId idempotency (in-flight + completed)
@@ -585,8 +838,16 @@ export class ImUserBridgeEngine {
     if (req.scope !== 'chat' && req.scope !== 'thread') {
       throw new BridgeProtocolError(400, 'invalid_request', 'scope must be "chat" or "thread"');
     }
-    if (typeof req.text !== 'string' || !req.text.trim()) {
-      throw new BridgeProtocolError(400, 'invalid_request', 'text must be a non-empty string');
+    if (typeof req.text !== 'string') {
+      throw new BridgeProtocolError(400, 'invalid_request', 'text must be a string');
+    }
+    const attachments = validateImUserBridgeAttachments(req.attachments, this.registry);
+    if (attachments.length === 0 && !req.text.trim()) {
+      throw new BridgeProtocolError(
+        400,
+        'invalid_request',
+        'text must be non-empty when attachments are empty',
+      );
     }
     if (req.scope === 'thread' && !req.rootMessageId?.trim() && !req.rootMessageAnchor) {
       throw new BridgeProtocolError(
@@ -613,6 +874,8 @@ export class ImUserBridgeEngine {
         return { ...res, deduplicated: true };
       }
     }
+
+    const clientIdSeed = clientRequestId ?? randomUUID();
 
     const execute = async (): Promise<ImUserBridgeSendResponse> => {
       const client = this.requireClient();
@@ -641,9 +904,14 @@ export class ImUserBridgeEngine {
           feedId: chatInfo.feedId,
           anchor: req.replyToAnchor,
         });
-        if (foundReplyTo) {
-          resolvedReplyToId = foundReplyTo;
+        if (!foundReplyTo) {
+          throw new BridgeProtocolError(
+            404,
+            'reply_to_message_not_found',
+            'Could not resolve the requested quote target; refusing to send without its quote.',
+          );
         }
+        resolvedReplyToId = foundReplyTo;
       }
 
       const { text: finalText, mentions } = await this.buildMentionsAndText({
@@ -654,31 +922,27 @@ export class ImUserBridgeEngine {
         text: req.text,
       });
 
-      const sendResult = await this.mapUpstreamErrors(async () => {
-        if (req.scope === 'thread') {
-          return client.sendThreadReply(resolvedRootId!, {
-            replyMode: 'thread',
-            text: finalText,
-            mentions,
-            editorType: 'rich',
-            ...(resolvedReplyToId && resolvedReplyToId !== resolvedRootId
-              ? { replyToMessageId: resolvedReplyToId }
-              : {}),
-          });
-        }
-        return client.sendChatMessage(chatInfo.feedId, {
+      const { primary: sendResult, all: allSendResults } = await this.mapUpstreamErrors(() =>
+        this.sendResolvedContent({
+          client,
+          feedId: chatInfo.feedId,
+          scope: req.scope,
+          rootMessageId: resolvedRootId,
+          replyToMessageId: resolvedReplyToId,
           text: finalText,
           mentions,
-          editorType: 'rich',
-          ...(resolvedReplyToId ? { replyToMessageId: resolvedReplyToId } : {}),
-        });
-      });
+          attachments,
+          clientIdSeed,
+        }),
+      );
 
-      if (sendResult.openMessageId && NUMERIC_ID_RE.test(sendResult.messageId)) {
-        await this.idCache.setMessageMapping(this.getNamespaceKey(), sendResult.openMessageId, {
-          messageId: sendResult.messageId,
-          feedId: chatInfo.feedId,
-        });
+      for (const result of allSendResults) {
+        if (result.openMessageId && NUMERIC_ID_RE.test(result.messageId)) {
+          await this.idCache.setMessageMapping(this.getNamespaceKey(), result.openMessageId, {
+            messageId: result.messageId,
+            feedId: chatInfo.feedId,
+          });
+        }
       }
 
       const senderName = sendResult.senderName ?? this.lastKnownUser?.name;
@@ -689,6 +953,9 @@ export class ImUserBridgeEngine {
         ...(sendResult.openMessageId ? { openMessageId: sendResult.openMessageId } : {}),
         ...(senderName ? { senderName } : {}),
         sentAt: sendResult.sentAt,
+        ...(allSendResults.length > 1
+          ? { extraMessageIds: allSendResults.slice(1).map(result => result.messageId) }
+          : {}),
       };
 
       if (clientRequestId) {
@@ -726,9 +993,28 @@ export class ImUserBridgeEngine {
         `Unsupported platform "${req.platform}"; only "lark" is supported.`,
       );
     }
-    const emoji = (req.emoji ?? req.emojiType ?? req.reactionType ?? '').trim();
+    if (req.action !== undefined && req.action !== 'add' && req.action !== 'remove') {
+      throw new BridgeProtocolError(400, 'invalid_request', 'action must be "add" or "remove"');
+    }
+    const rawEmojiValues = [req.emoji, req.emojiType, req.reactionType];
+    if (rawEmojiValues.some(value => value !== undefined && typeof value !== 'string')) {
+      throw new BridgeProtocolError(400, 'invalid_request', 'emoji fields must be strings');
+    }
+    const emojiValues = rawEmojiValues
+      .filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+      .map(value => value.trim());
+    const emoji = emojiValues[0] ?? '';
     if (!emoji) {
       throw new BridgeProtocolError(400, 'invalid_request', 'emoji is required');
+    }
+    if (emojiValues.some(value => value !== emoji)) {
+      throw new BridgeProtocolError(400, 'invalid_request', 'Conflicting emoji fields are not allowed');
+    }
+    if (emoji.length > 64 || /[\x00-\x1f\x7f]/.test(emoji)) {
+      throw new BridgeProtocolError(400, 'invalid_request', 'emoji must be at most 64 safe characters');
+    }
+    if (req.messageId !== undefined && typeof req.messageId !== 'string') {
+      throw new BridgeProtocolError(400, 'invalid_request', 'messageId must be a string');
     }
     if (!req.messageId?.trim() && !req.messageAnchor) {
       throw new BridgeProtocolError(400, 'invalid_request', 'messageId is required');
