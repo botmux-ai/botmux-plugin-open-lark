@@ -3,7 +3,11 @@ import https from 'node:https';
 import net from 'node:net';
 import type {
   BridgeUserInfo,
+  ImUserBridgeEditorType,
+  ImUserBridgeEmoji,
   OpenLarkConversationInfo,
+  OpenLarkEmojiCatalog,
+  OpenLarkEmojiCatalogItem,
   OpenLarkMemberItem,
   OpenLarkMention,
   OpenLarkMessageItem,
@@ -466,9 +470,67 @@ export interface OpenLarkImageReference {
 export interface OpenLarkRichMessagePayload {
   text: string;
   mentions: OpenLarkMention[];
-  editorType: 'rich';
+  editorType: ImUserBridgeEditorType;
   clientId: string;
+  title?: string;
+  emojis?: ImUserBridgeEmoji[];
   images?: OpenLarkImageReference[];
+}
+
+export const OPEN_LARK_EMOJI_MEDIA_MAX_BYTES = 512 * 1024;
+const SAFE_ICON_KEY_RE = /^[A-Za-z0-9._-]{1,128}\.(?:png|webp|gif|jpg|jpeg)$/i;
+const ALLOWED_EMOJI_MEDIA_TYPES = new Set(['image/png', 'image/webp', 'image/gif', 'image/jpeg']);
+
+function safeIconKeyFromImageUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const imageUrl = raw.trim();
+  const iconKey = imageUrl.slice(imageUrl.lastIndexOf('/') + 1);
+  if (!SAFE_ICON_KEY_RE.test(iconKey) || iconKey.includes('..')) return undefined;
+  return iconKey;
+}
+
+export function parseOpenLarkEmojiCatalog(value: unknown): OpenLarkEmojiCatalog {
+  const unwrapped = unwrapData(value);
+  if (!Array.isArray(unwrapped.items) || !Array.isArray(unwrapped.groups)) {
+    throw new OpenLarkHttpError(
+      502,
+      'invalid_emoji_catalog_response',
+      'Open Lark emoji catalog response must contain items and groups arrays.',
+    );
+  }
+
+  const items: OpenLarkEmojiCatalogItem[] = [];
+  for (const value of unwrapped.items) {
+    const rec = asRecord(value);
+    if (!rec) continue;
+    const key = pickString(rec.key);
+    const label = pickString(rec.label);
+    if (!key || !label) continue;
+    const iconKey = safeIconKeyFromImageUrl(rec.imageUrl ?? rec.image_url);
+    const rawSkinKeys = rec.skinKeys ?? rec.skin_keys;
+    const skinKeys = Array.isArray(rawSkinKeys)
+      ? rawSkinKeys.map(key => pickString(key)).filter((key): key is string => Boolean(key))
+      : undefined;
+    items.push({
+      key,
+      label,
+      ...(iconKey ? { iconKey, resourceKey: iconKey } : {}),
+      ...(skinKeys ? { skinKeys } : {}),
+    });
+  }
+
+  const groups: OpenLarkEmojiCatalog['groups'] = [];
+  for (const value of unwrapped.groups) {
+    const rec = asRecord(value);
+    if (!rec) continue;
+    const id = pickString(rec.id, rec.key);
+    if (!id || !Array.isArray(rec.keys)) continue;
+    groups.push({
+      id,
+      keys: rec.keys.map(key => pickString(key)).filter((key): key is string => Boolean(key)),
+    });
+  }
+  return { items, groups };
 }
 
 /**
@@ -603,6 +665,80 @@ export class OpenLarkClient {
     }
     const { json } = await this.requestJson({ method: 'POST', ...opts });
     return json;
+  }
+
+  async getEmojiCatalog(opts?: { timeoutMs?: number }): Promise<OpenLarkEmojiCatalog> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: '/agent/v1/resources/emojis',
+      timeoutMs: opts?.timeoutMs ?? 8_000,
+    });
+    return parseOpenLarkEmojiCatalog(json);
+  }
+
+  async getEmojiMedia(
+    resourceKey: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<{ bytes: Buffer; contentType: string }> {
+    if (!SAFE_ICON_KEY_RE.test(resourceKey) || resourceKey.includes('..')) {
+      throw new OpenLarkHttpError(400, 'invalid_media_key', 'Invalid emoji media resource key.');
+    }
+    const url = this.buildUrl(`/agent/v1/media/${encodeURIComponent(resourceKey)}`);
+    let res: HttpResponseResult;
+    try {
+      res = await directHttpRequest({
+        url,
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          Accept: 'image/png,image/webp,image/gif,image/jpeg',
+          ...(this.accountIndex !== undefined
+            ? { 'X-Open-Lark-Account': String(this.accountIndex) }
+            : {}),
+        },
+        timeoutMs: opts?.timeoutMs ?? 8_000,
+        maxResponseBytes: OPEN_LARK_EMOJI_MEDIA_MAX_BYTES,
+      });
+    } catch (err) {
+      if (err instanceof OpenLarkNetworkError && err.code === 'RESPONSE_TOO_LARGE') {
+        throw new OpenLarkHttpError(
+          502,
+          'emoji_media_too_large',
+          `Open Lark emoji media exceeded ${OPEN_LARK_EMOJI_MEDIA_MAX_BYTES} bytes.`,
+        );
+      }
+      throw err;
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      throw new OpenLarkHttpError(
+        res.status,
+        'unexpected_redirect',
+        'Refused redirect from Open Lark emoji media endpoint.',
+      );
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new OpenLarkHttpError(
+        res.status,
+        `http_${res.status}`,
+        `Open Lark emoji media returned HTTP ${res.status}.`,
+      );
+    }
+    const rawContentType = res.headers['content-type'];
+    const contentType = typeof rawContentType === 'string'
+      ? rawContentType.split(';', 1)[0]!.trim().toLowerCase()
+      : '';
+    if (!ALLOWED_EMOJI_MEDIA_TYPES.has(contentType)) {
+      throw new OpenLarkHttpError(
+        502,
+        'invalid_emoji_media_type',
+        'Open Lark emoji media did not return an allowed image Content-Type.',
+      );
+    }
+    if (res.body.length === 0) {
+      throw new OpenLarkHttpError(502, 'empty_emoji_media', 'Open Lark returned empty emoji media.');
+    }
+    return { bytes: res.body, contentType };
   }
 
   async getCapabilities(opts?: { timeoutMs?: number }): Promise<Record<string, unknown>> {
@@ -915,14 +1051,18 @@ export class OpenLarkClient {
 
   async listMembers(
     feedId: string,
-    opts?: { limit?: number; cursor?: string; timeoutMs?: number },
+    opts?: { limit?: number; cursor?: string; q?: string; timeoutMs?: number },
   ): Promise<ListMembersResult> {
+    const queryText = opts?.q?.trim();
     const { json } = await this.requestJson({
       method: 'GET',
-      path: `/agent/v1/conversations/${encodeURIComponent(feedId)}/members`,
+      path: queryText
+        ? `/agent/v1/conversations/${encodeURIComponent(feedId)}/members/search`
+        : `/agent/v1/conversations/${encodeURIComponent(feedId)}/members`,
       query: {
         limit: opts?.limit ?? 50,
-        ...(opts?.cursor ? { cursor: opts.cursor } : {}),
+        ...(opts?.cursor && !queryText ? { cursor: opts.cursor } : {}),
+        ...(queryText ? { q: queryText } : {}),
       },
       timeoutMs: opts?.timeoutMs ?? 8_000,
     });
@@ -942,11 +1082,13 @@ export class OpenLarkClient {
     for (const item of rawList) {
       const rec = asRecord(item);
       if (!rec) continue;
-      const userId = pickNumericId(rec.userId, rec.user_id, rec.id);
+      const userId = pickString(rec.userId, rec.user_id, rec.id);
       if (!userId) continue;
       const openId = pickString(rec.openId, rec.open_id);
+      const enName = pickString(rec.enName, rec.en_name);
+      const pinyin = pickString(rec.namePinyin, rec.name_pinyin, rec.pinyin);
       const name =
-        pickString(rec.name, rec.displayName, rec.display_name, rec.enName, rec.nickname) ?? userId;
+        pickString(rec.displayName, rec.display_name, rec.name, rec.enName, rec.en_name, rec.nickname) ?? userId;
       const rawType = pickString(rec.userType, rec.user_type, rec.type)?.toLowerCase();
       const isBot =
         rec.isBot === true ||
@@ -959,6 +1101,8 @@ export class OpenLarkClient {
         userId,
         ...(openId ? { openId } : {}),
         name,
+        ...(enName ? { enName } : {}),
+        ...(pinyin ? { pinyin } : {}),
         ...(rawType ? { userType: rawType } : {}),
         ...(isBot ? { isBot: true } : {}),
       });
@@ -988,6 +1132,8 @@ export class OpenLarkClient {
         mentions: payload.mentions,
         editorType: payload.editorType,
         clientId: payload.clientId,
+        ...(payload.title ? { title: payload.title } : {}),
+        ...(payload.emojis?.length ? { emojis: payload.emojis } : {}),
         ...(payload.images?.length ? { images: payload.images } : {}),
       },
       timeoutMs: opts?.timeoutMs ?? 20_000,
@@ -1009,6 +1155,8 @@ export class OpenLarkClient {
         mentions: payload.mentions,
         editorType: payload.editorType,
         clientId: payload.clientId,
+        ...(payload.title ? { title: payload.title } : {}),
+        ...(payload.emojis?.length ? { emojis: payload.emojis } : {}),
         ...(payload.images?.length ? { images: payload.images } : {}),
       },
       timeoutMs: opts?.timeoutMs ?? 20_000,

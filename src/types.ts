@@ -10,15 +10,27 @@ export const IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
 export const IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const IM_USER_BRIDGE_EXTENSION_ENDPOINTS = {
+  members: '/botmux/im-user-bridge/members',
+  emojis: '/botmux/im-user-bridge/emojis',
+  media: '/botmux/im-user-bridge/media',
+} as const;
 export const IM_USER_BRIDGE_FEATURES = {
   image: true,
   file: true,
   quote: true,
   react: true,
+  mentions: true,
+  emojis: true,
+  richText: true,
+  postTitle: true,
+  inlineImages: true,
   maxImageBytes: IM_USER_BRIDGE_MAX_IMAGE_BYTES,
   maxFileBytes: IM_USER_BRIDGE_MAX_FILE_BYTES,
   maxAttachments: IM_USER_BRIDGE_MAX_ATTACHMENTS,
+  endpoints: IM_USER_BRIDGE_EXTENSION_ENDPOINTS,
 } as const;
+// The v1 discovery manifest deliberately exposes only these original endpoints.
 export const IM_USER_BRIDGE_ENDPOINTS = {
   status: '/botmux/im-user-bridge/status',
   send: '/botmux/im-user-bridge/send',
@@ -99,9 +111,19 @@ export interface ImUserBridgeStatusResponse {
     file: true;
     quote: true;
     react: true;
+    mentions: true;
+    emojis: true;
+    richText: true;
+    postTitle: true;
+    inlineImages: true;
     maxImageBytes: number;
     maxFileBytes: number;
     maxAttachments: number;
+    endpoints: {
+      members: string;
+      emojis: string;
+      media: string;
+    };
   };
 }
 
@@ -135,6 +157,20 @@ export interface ImUserBridgeAttachment {
   size?: number;
   width?: number;
   height?: number;
+  inlineId?: string;
+}
+
+export type ImUserBridgeEditorType = 'simple' | 'rich' | 'markdown' | 'post';
+
+export interface ImUserBridgeMention {
+  id: string;
+  name: string;
+  isAll?: boolean;
+}
+
+export interface ImUserBridgeEmoji {
+  key: string;
+  label: string;
 }
 
 export interface ImUserBridgeSendRequest {
@@ -148,6 +184,10 @@ export interface ImUserBridgeSendRequest {
   replyToMessageId?: string;
   replyToAnchor?: MessageAnchor;
   text: string;
+  editorType?: ImUserBridgeEditorType;
+  title?: string;
+  mentions?: ImUserBridgeMention[];
+  emojis?: ImUserBridgeEmoji[];
   mentionBot?: MentionBotConfig;
   attachments?: ImUserBridgeAttachment[];
   clientRequestId?: string;
@@ -183,6 +223,44 @@ export interface ImUserBridgeReactResponse {
   emoji: string;
 }
 
+export interface ImUserBridgeMembersRequest {
+  platform?: string;
+  sessionId?: string;
+  chatId: string;
+  chatType?: string;
+  q?: string;
+  limit?: number;
+}
+
+export interface ImUserBridgeMember {
+  id: string;
+  name: string;
+  enName?: string;
+  pinyin?: string;
+  kind: 'bot' | 'user';
+}
+
+export interface ImUserBridgeMembersResponse {
+  ok: true;
+  platform: 'lark';
+  members: ImUserBridgeMember[];
+  supportsMentionAll: boolean;
+}
+
+export interface ImUserBridgeEmojiCatalogItem {
+  key: string;
+  label: string;
+  iconKey?: string;
+  skinKeys?: string[];
+}
+
+export interface ImUserBridgeEmojiCatalogResponse {
+  ok: true;
+  platform: 'lark';
+  emojis: ImUserBridgeEmojiCatalogItem[];
+  groups: Array<{ id: string; keys: string[] }>;
+}
+
 export interface ImUserBridgeErrorResponse {
   ok: false;
   code: string;
@@ -210,8 +288,23 @@ export interface OpenLarkMemberItem {
   userId: string;
   openId?: string;
   name: string;
+  enName?: string;
+  pinyin?: string;
   userType?: string;
   isBot?: boolean;
+}
+
+export interface OpenLarkEmojiCatalogItem {
+  key: string;
+  label: string;
+  iconKey?: string;
+  resourceKey?: string;
+  skinKeys?: string[];
+}
+
+export interface OpenLarkEmojiCatalog {
+  items: OpenLarkEmojiCatalogItem[];
+  groups: Array<{ id: string; keys: string[] }>;
 }
 
 export interface OpenLarkConversationInfo {

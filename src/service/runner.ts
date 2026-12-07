@@ -4,6 +4,7 @@ import { watch as fsWatch, realpathSync, type FSWatcher } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  ImUserBridgeMembersRequest,
   ImUserBridgeReactRequest,
   ImUserBridgeSendRequest,
   LoadedPluginSettings,
@@ -11,6 +12,7 @@ import type {
 import {
   DEFAULT_SERVICE_PORT,
   IM_USER_BRIDGE_ENDPOINTS,
+  IM_USER_BRIDGE_EXTENSION_ENDPOINTS,
   IM_USER_BRIDGE_TOKEN_ENV,
   PLUGIN_ID,
 } from '../types.ts';
@@ -27,6 +29,7 @@ import { PersistentIdCache, RuntimeStateStore, makeCacheNamespaceKey } from '../
 import { BridgeProtocolError, ImUserBridgeEngine } from '../bridge/engine.ts';
 import {
   MAX_BRIDGE_BODY_BYTES,
+  MAX_BRIDGE_MEMBERS_BODY_BYTES,
   MAX_BRIDGE_SEND_BODY_BYTES,
   MAX_CONTROL_BODY_BYTES,
   RequestBodyError,
@@ -63,6 +66,7 @@ export interface StartServiceOptions {
   imUserBridgeToken?: string;
   statusTimeoutMs?: number;
   statusCacheTtlMs?: number;
+  emojiCacheTtlMs?: number;
   configPollIntervalMs?: number;
 }
 
@@ -75,6 +79,20 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(payload);
+}
+
+function sendEmojiMedia(
+  res: http.ServerResponse,
+  media: { bytes: Buffer; contentType: string },
+): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(200, {
+    'Content-Type': media.contentType,
+    'Content-Length': String(media.bytes.length),
+    'Cache-Control': 'private, max-age=86400',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(media.bytes);
 }
 
 async function computeSettingsFingerprint(pluginHome: string): Promise<string> {
@@ -150,6 +168,7 @@ export async function startOpenLarkService(
     registry,
     statusTimeoutMs: opts.statusTimeoutMs,
     statusCacheTtlMs: opts.statusCacheTtlMs,
+    emojiCacheTtlMs: opts.emojiCacheTtlMs,
   });
 
   const startedAtMs = Date.now();
@@ -258,6 +277,43 @@ export async function startOpenLarkService(
           parsedUrl.searchParams.get('bypassCache') === '1';
         const status = await engine.getStatus({ bypassCache });
         sendJson(res, 200, status);
+        return;
+      }
+
+      if (pathname === IM_USER_BRIDGE_EXTENSION_ENDPOINTS.members) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use POST' });
+          return;
+        }
+        const raw = await readRawBodyBounded(req, {
+          maxBytes: MAX_BRIDGE_MEMBERS_BODY_BYTES,
+          timeoutMs: 10_000,
+        });
+        const body = parseJsonBody(raw) as unknown as ImUserBridgeMembersRequest;
+        const result = await engine.getMembers(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === IM_USER_BRIDGE_EXTENSION_ENDPOINTS.emojis) {
+        if (method !== 'GET') {
+          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use GET' });
+          return;
+        }
+        sendJson(res, 200, await engine.getEmojis());
+        return;
+      }
+
+      if (pathname === IM_USER_BRIDGE_EXTENSION_ENDPOINTS.media) {
+        if (method !== 'GET') {
+          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use GET' });
+          return;
+        }
+        const keys = parsedUrl.searchParams.getAll('key');
+        if (keys.length !== 1) {
+          throw new BridgeProtocolError(400, 'invalid_media_key', 'Exactly one emoji media key is required.');
+        }
+        sendEmojiMedia(res, await engine.getEmojiMedia(keys[0]!));
         return;
       }
 

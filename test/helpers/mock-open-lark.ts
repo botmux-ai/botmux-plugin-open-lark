@@ -10,13 +10,21 @@ export interface RecordedRequest {
   rawBody?: Buffer;
 }
 
+export type MockOpenLarkMemberItem = Omit<OpenLarkMemberItem, 'name'> & {
+  name?: string;
+  displayName?: string;
+  namePinyin?: string;
+  avatarUrl?: string;
+  description?: string;
+};
+
 export interface MockConversationData {
   feedId: string;
   openChatId: string;
   chatType?: string;
   isP2p?: boolean;
   messages: OpenLarkMessageItem[];
-  members: OpenLarkMemberItem[];
+  members: MockOpenLarkMemberItem[];
 }
 
 export interface MockOpenLarkOptions {
@@ -119,6 +127,23 @@ export class MockOpenLarkServer {
   readonly inChatSearchResults = new Map<string, OpenLarkMessageItem[]>();
   readonly storedSearchResults = new Map<string, OpenLarkMessageItem[]>();
   readonly responseOverrides = new Map<string, MockResponse>();
+  emojiItems: Array<Record<string, unknown>> = [
+    { key: 'OK', label: 'OK', imageUrl: '/agent/v1/media/emoji_ok_v2.png', skinKeys: [] },
+    { key: 'THUMBSUP', label: 'Thumbs up', imageUrl: '/agent/v1/media/emoji_thumbsup_v2.png', skinKeys: [] },
+    { key: 'NEW', label: 'New', imageUrl: '/agent/v1/media/v2_extensionless', skinKeys: [] },
+  ];
+  emojiGroups: Array<Record<string, unknown>> = [
+    { id: 'default', keys: ['OK', 'THUMBSUP', 'NEW'] },
+  ];
+  readonly emojiMedia = new Map<string, {
+    body: Buffer;
+    contentType: string;
+    status?: number;
+    headers?: Record<string, string>;
+  }>([
+    ['emoji_ok_v2.png', { body: Buffer.from([0x89, 0x50, 0x4e, 0x47]), contentType: 'image/png' }],
+    ['emoji_thumbsup_v2.png', { body: Buffer.from([0x47, 0x49, 0x46, 0x38]), contentType: 'image/gif' }],
+  ]);
   readonly sentMessages: Array<{
     kind: 'chat' | 'thread' | 'direct';
     targetId: string;
@@ -285,6 +310,88 @@ export class MockOpenLarkServer {
       return fail('INVALID_FILE_UPLOAD', 'file query clientId must be a UUIDv5');
     }
 
+    if (method === 'POST' && pathname === '/agent/v1/image-uploads') {
+      if (
+        !body ||
+        !hasOnlyKeys(body, ['clientId', 'data', 'mimeType', 'name']) ||
+        typeof body.data !== 'string' || !body.data ||
+        typeof body.mimeType !== 'string' || !body.mimeType.startsWith('image/') ||
+        typeof body.name !== 'string' || !body.name.trim()
+      ) {
+        return fail('INVALID_IMAGE_UPLOAD', 'image upload requires clientId, base64 data, mimeType, and name');
+      }
+    }
+
+    const isChatSend = method === 'POST' && /^\/agent\/v1\/conversations\/[^/]+\/messages$/.test(pathname);
+    const isReplySend = method === 'POST' && /^\/agent\/v1\/messages\/[^/]+\/replies$/.test(pathname);
+    if (isChatSend || isReplySend) {
+      const allowedKeys = ['text', 'mentions', 'editorType', 'clientId', 'title', 'emojis', 'images'];
+      if (isReplySend) allowedKeys.push('replyMode');
+      if (
+        !body ||
+        !hasOnlyKeys(body, allowedKeys) ||
+        typeof body.text !== 'string' ||
+        !Array.isArray(body.mentions) || body.mentions.length > 50 ||
+        typeof body.editorType !== 'string' || !['simple', 'rich', 'markdown', 'post'].includes(body.editorType) ||
+        (body.title !== undefined && (typeof body.title !== 'string' || Array.from(body.title.trim()).length > 256)) ||
+        (body.emojis !== undefined && (!Array.isArray(body.emojis) || body.emojis.length > 100)) ||
+        (body.images !== undefined && !Array.isArray(body.images)) ||
+        (isReplySend && body.replyMode !== 'direct' && body.replyMode !== 'thread')
+      ) {
+        return fail('INVALID_RICH_MESSAGE', 'message body does not match the rich editor contract');
+      }
+      for (const mention of body.mentions) {
+        if (
+          !isRecord(mention) || !hasOnlyKeys(mention, ['userId', 'name']) ||
+          typeof mention.userId !== 'string' || !mention.userId.trim() ||
+          typeof mention.name !== 'string' || !mention.name.trim() ||
+          !body.text.includes(`@${mention.name}`)
+        ) {
+          return fail('MENTION_NOT_IN_TEXT', 'every mention must have a matching @name in text');
+        }
+      }
+      for (const emoji of (body.emojis as unknown[] | undefined) ?? []) {
+        if (
+          !isRecord(emoji) || !hasOnlyKeys(emoji, ['key', 'label']) ||
+          typeof emoji.key !== 'string' || !emoji.key.trim() ||
+          typeof emoji.label !== 'string' || !emoji.label.trim() ||
+          !body.text.includes(`[${emoji.label}]`)
+        ) {
+          return fail('EMOJI_NOT_IN_TEXT', 'every emoji must have a matching [label] in text');
+        }
+      }
+      for (const image of (body.images as unknown[] | undefined) ?? []) {
+        if (
+          !isRecord(image) || !hasOnlyKeys(image, ['id', 'key', 'name', 'width', 'height']) ||
+          typeof image.id !== 'string' || !image.id ||
+          typeof image.key !== 'string' || !image.key ||
+          typeof image.name !== 'string' || !image.name ||
+          !body.text.includes(`￼${image.id}￼`)
+        ) {
+          return fail('IMAGE_NOT_IN_TEXT', 'every inline image must have a matching object placeholder');
+        }
+      }
+    }
+
+    const memberRoute = /^\/agent\/v1\/conversations\/[^/]+\/members(?:\/search)?$/.test(pathname);
+    if (method === 'GET' && memberRoute) {
+      const search = pathname.endsWith('/members/search');
+      const limit = Number(query.limit);
+      if (
+        !hasOnlyKeys(query, search ? ['q', 'limit'] : ['limit', 'cursor']) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+        (search && (typeof query.q !== 'string' || !query.q.trim()))
+      ) {
+        return fail('INVALID_MEMBER_QUERY', 'member reads require a bounded limit and search q');
+      }
+    }
+    if (method === 'GET' && pathname === '/agent/v1/resources/emojis' && !hasOnlyKeys(query, [])) {
+      return fail('INVALID_EMOJI_QUERY', 'emoji catalog accepts no query parameters');
+    }
+    if (method === 'GET' && /^\/agent\/v1\/media\/[^/]+$/.test(pathname) && !hasOnlyKeys(query, [])) {
+      return fail('INVALID_MEDIA_QUERY', 'emoji media accepts no query parameters');
+    }
+
     if (method === 'POST' && /^\/agent\/v1\/messages\/[^/]+\/reactions$/.test(pathname)) {
       if (
         !body ||
@@ -445,6 +552,18 @@ export class MockOpenLarkServer {
     };
   }
 
+  private toWireMember(member: MockOpenLarkMemberItem): Record<string, unknown> {
+    const { name, isBot: _isBot, ...rest } = member;
+    return {
+      ...rest,
+      userId: member.userId,
+      displayName: member.displayName ?? name ?? member.userId,
+      enName: member.enName ?? '',
+      namePinyin: member.namePinyin ?? '',
+      userType: member.userType ?? 'user',
+    };
+  }
+
   private makeSendResult(messageId: string, prefix: string): Record<string, unknown> {
     return {
       messageId,
@@ -507,6 +626,27 @@ export class MockOpenLarkServer {
         return;
       }
       this.sendJson(res, 200, { authenticated: true, user: this.user });
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/agent/v1/resources/emojis') {
+      this.sendJson(res, 200, { items: this.emojiItems, groups: this.emojiGroups });
+      return;
+    }
+
+    const mediaMatch = /^\/agent\/v1\/media\/([^/]+)$/.exec(url.pathname);
+    if (method === 'GET' && mediaMatch) {
+      const key = decodeURIComponent(mediaMatch[1]!);
+      const media = this.emojiMedia.get(key);
+      if (!media) {
+        this.sendJson(res, 404, { code: 'media_not_found', message: 'Unknown emoji media' });
+        return;
+      }
+      res.writeHead(media.status ?? 200, {
+        'Content-Type': media.contentType,
+        ...(media.headers ?? {}),
+      });
+      res.end(media.body);
       return;
     }
 
@@ -609,7 +749,7 @@ export class MockOpenLarkServer {
       return;
     }
 
-    const membersMatch = /^\/agent\/v1\/conversations\/([^/]+)\/members$/.exec(url.pathname);
+    const membersMatch = /^\/agent\/v1\/conversations\/([^/]+)\/members(\/search)?$/.exec(url.pathname);
     if (method === 'GET' && membersMatch) {
       const feedId = decodeURIComponent(membersMatch[1]!);
       const conv = this.conversationsByFeedId.get(feedId);
@@ -617,7 +757,17 @@ export class MockOpenLarkServer {
         this.sendJson(res, 404, { code: 'chat_not_found', message: 'Conversation not found' });
         return;
       }
-      this.sendJson(res, 200, { members: conv.members, hasMore: false });
+      const q = (query.q ?? '').trim().toLowerCase();
+      const searched = membersMatch[2] && q
+        ? conv.members.filter(member => {
+            const wire = this.toWireMember(member);
+            return ['displayName', 'enName', 'namePinyin'].some(field =>
+              String(wire[field] ?? '').toLowerCase().includes(q),
+            );
+          })
+        : conv.members;
+      const limit = Number(query.limit) || 50;
+      this.sendJson(res, 200, { items: searched.slice(0, limit).map(member => this.toWireMember(member)) });
       return;
     }
 

@@ -203,6 +203,48 @@ async function validateStandaloneDistCopy() {
     const urls = defCustom.urls({ host: '[::1]', env: {}, port: 19555 });
     assert.equal(urls.healthUrl, 'http://[::1]:19555/health');
 
+    // Built service advertises v0.3 through status.features only; manifest remains exact v1.
+    const runnerMod = await import(pathToFileURL(join(copiedDist, 'service', 'runner.js')).href);
+    const running = await runnerMod.startOpenLarkService({
+      pluginHome: fakeHome,
+      port: 0,
+      imUserBridgeToken: 'standalone-validation-host-token',
+    });
+    try {
+      const statusResponse = await fetch(`http://127.0.0.1:${running.port}/botmux/im-user-bridge/status`, {
+        headers: {
+          Authorization: 'Bearer standalone-validation-host-token',
+          'X-Botmux-Plugin-Id': 'open-lark',
+        },
+      });
+      assert.equal(statusResponse.status, 200);
+      const status = await statusResponse.json();
+      assert.deepEqual(status.capabilities, ['status', 'send', 'react']);
+      assert.deepEqual(status.features, {
+        image: true,
+        file: true,
+        quote: true,
+        react: true,
+        mentions: true,
+        emojis: true,
+        richText: true,
+        postTitle: true,
+        inlineImages: true,
+        maxImageBytes: 7340032,
+        maxFileBytes: 20971520,
+        maxAttachments: 5,
+        endpoints: {
+          members: '/botmux/im-user-bridge/members',
+          emojis: '/botmux/im-user-bridge/emojis',
+          media: '/botmux/im-user-bridge/media',
+        },
+      });
+      const unauthenticated = await fetch(`http://127.0.0.1:${running.port}/botmux/im-user-bridge/emojis`);
+      assert.equal(unauthenticated.status, 401);
+    } finally {
+      await running.close();
+    }
+
     // 2. Settings adapter check (never returns plaintext token)
     const settingsMod = await import(pathToFileURL(join(copiedDist, 'server', 'settings.js')).href);
     assert.equal(typeof settingsMod.getSettings, 'function');

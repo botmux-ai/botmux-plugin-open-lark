@@ -13,7 +13,8 @@ Official lightweight **IM User Bridge** and **MCP** plugin for [Botmux](https://
 ## Features / 核心功能
 
 - **Botmux `imUserBridge` v1 Official Implementation** (`dist/im-user-bridge/index.json`):
-  - Send top-level chat messages, thread replies, and single-message quote replies as your own Lark identity. Images and files are supported, including attachment-only messages and captioned/mentioned multi-image rich messages.<br>支持主会话消息、话题回复、单条消息引用回复，以及纯附件、图片配文和 @Bot 多图富文本消息。
+  - Send top-level chat messages, thread replies, and single-message quote replies as your own Lark identity. Images and files are supported, including attachment-only messages, captioned/mentioned multi-image rich messages, and inline `￼<inlineId>￼` image placement.<br>支持主会话消息、话题回复、单条消息引用回复，以及纯附件、图片配文、@Bot 多图富文本和 `￼<inlineId>￼` 图文混排。
+  - Backward-compatible v0.3 composer support adds member autocomplete, the native emoji catalog, explicit mentions, `simple` / `rich` / `markdown` / `post` editor types, and optional titles.<br>向后兼容的 v0.3 输入框能力包括成员联想、原生表情目录、显式提及、四种编辑器类型和可选标题。
   - Add or remove emoji reactions (`POST /botmux/im-user-bridge/react`).<br>支持添加和取消表情回应。
   - Live bridge/account readiness (`GET /botmux/im-user-bridge/status`) with an optional `features` advertisement. The v1 manifest and `capabilities: ["status", "send", "react"]` remain unchanged for older Botmux releases.<br>状态接口通过可选 `features` 声明扩展能力；v1 manifest 与能力白名单保持不变，旧版 Botmux 可直接忽略新字段。
 - **Persistent Bounded ID Mapping Cache & Deep Read-Only Resolution**:
@@ -135,9 +136,19 @@ Older Botmux releases can ignore this optional status field; it does not alter t
     "file": true,
     "quote": true,
     "react": true,
+    "mentions": true,
+    "emojis": true,
+    "richText": true,
+    "postTitle": true,
+    "inlineImages": true,
     "maxImageBytes": 7340032,
     "maxFileBytes": 20971520,
-    "maxAttachments": 5
+    "maxAttachments": 5,
+    "endpoints": {
+      "members": "/botmux/im-user-bridge/members",
+      "emojis": "/botmux/im-user-bridge/emojis",
+      "media": "/botmux/im-user-bridge/media"
+    }
   }
 }
 ```
@@ -145,6 +156,26 @@ Older Botmux releases can ignore this optional status field; it does not alter t
 `POST /botmux/im-user-bridge/send` accepts an optional `attachments` array. Each item contains `kind` (`image` or `file`), a safe `name`, a valid `mimeType`, canonical standard `dataBase64` without a `data:` prefix, and optional `size`, `width`, and `height`. Text may be `""` only when at least one attachment exists. Limits are **7 MiB per image**, **20 MiB per file**, **five attachments**, and **25 MiB combined decoded bytes**. The send route accepts at most 38 MiB of JSON; other bridge routes retain their tight body limits.
 
 发送接口新增可选 `attachments` 数组，并严格校验类型、安全文件名、MIME、标准 base64 和解码字节数。单图 7 MiB、单文件 20 MiB、最多 5 个附件、总解码大小 25 MiB；仅发送路由放宽到 38 MiB JSON，其他路由仍保持紧边界。错误响应不会回显 base64 正文或 Token。
+
+### v0.3 Composer Routes / 输入框扩展路由
+
+All three routes use the same host Bearer authentication, loopback-only listener, `Host` validation, and `Origin` rejection as the original bridge routes. They are deliberately advertised under `status.features.endpoints`, **not** added to the v1 manifest.
+
+三个扩展路由与原桥接接口共享恒时鉴权及 loopback / Host / Origin 安全边界，只通过 `status.features.endpoints` 发现，不改变 v1 manifest。
+
+- `POST /botmux/im-user-bridge/members` accepts `{ chatId, q?, limit?, platform?, sessionId?, chatType? }` with a **16 KiB** body limit. `limit` defaults to 50 and is clamped to 1–100. A non-empty trimmed `q` uses read-only `GET /agent/v1/conversations/:feedId/members/search`; otherwise it uses `/members`. Responses contain only `id`, display `name`, optional `enName` / `pinyin`, `kind`, and `supportsMentionAll`; avatar URLs, descriptions, and other metadata are never forwarded. Unknown chats fail closed with 404.<br>成员联想严格只读，不调用标已读接口；响应不回传头像 URL、描述等元数据，未知会话直接 404。
+- `GET /botmux/im-user-bridge/emojis` returns Open Lark's `{ items, groups }` catalog as `{ emojis, groups }`, with a ten-minute in-memory cache. All catalog entries are retained. `iconKey` is present only when the final `imageUrl` segment is a safe image filename; internal resource mappings and upstream URLs are not exposed.<br>原生表情目录缓存 10 分钟，保留全部条目和分组，仅对符合安全文件名规则的图标返回 `iconKey`。
+- `GET /botmux/im-user-bridge/media?key=<iconKey>` is an **emoji-icon-only** byte proxy. Keys must match the `emoji_...` image filename rule and exist in the cached catalog allowlist. Arbitrary media keys, path traversal, redirects, non-image responses, and bodies over 512 KiB fail closed. Successful responses include `Cache-Control: private, max-age=86400` and `X-Content-Type-Options: nosniff`.<br>媒体路由仅代理白名单内的表情图标，不是通用媒体代理；非法 key、重定向、非图片响应和超限内容均被拒绝。
+
+`POST /botmux/im-user-bridge/send` additionally accepts:
+
+- `editorType`: `simple`, `rich`, `markdown`, or `post`; other values return 400. Omitting it preserves the previous rich-message behavior.
+- `title`: trimmed to at most 256 characters and forwarded only for `rich` / `markdown` / `post`, or when inline images are present.
+- `mentions`: at most 50 `{ id, name, isAll? }` entries. Every entry needs non-empty `id` and `name`; entries without an exact `@<name>` in the source text are dropped to avoid `MENTION_NOT_IN_TEXT`. `isAll: true` becomes `{ userId: "all", name: "所有人" }`. Supplying `mentions`, even `[]`, disables automatic `mentionBot` prefixing; omitting it preserves the legacy path.
+- `emojis`: at most 100 `{ key, label }` entries, retaining only non-empty values whose `[label]` occurs in the source text.
+- `attachments[].inlineId`: a UUID or safe 8–64 character ID, valid only on images. When text contains the matching `￼<inlineId>￼` object-replacement placeholder, the plugin uploads through `/agent/v1/image-uploads`, sends `images: [{ id, key, name, width?, height? }]`, and preserves the placeholder position instead of appending it. Inline messages promote missing/`simple` editors to `rich`, use `post` when a title is present, and pass `markdown` through unchanged. Existing non-inline image/file behavior, `extraMessageIds`, and deterministic RFC-4122 UUIDv5 `clientId` idempotency remain intact.
+
+发送扩展会过滤正文中不存在的提及和表情，避免上游 400；显式空 `mentions` 同样不会重复前置 @Bot。图文混排使用原文中的对象替换占位符，文件及无占位符图片仍沿用原附件流程。
 
 Single-message quotes use `POST /agent/v1/messages/:messageId/replies` with `replyMode: "direct"` for chat scope. Thread quotes target the explicitly resolved reply message with `replyMode: "thread"`; otherwise the resolved thread root is used. Files preserve the primary `messageId` and report any additional file/text messages through `extraMessageIds`.
 
@@ -160,6 +191,7 @@ Single-message quotes use `POST /agent/v1/messages/:messageId/replies` with `rep
   - All API responses, error messages, and MCP outputs are scrubbed by `SecretRegistry` so secrets are never echoed or logged.
   - Redirects from Open Lark endpoints are refused fail-closed so the Agent Token can never be forwarded to an untrusted host.
 - **Strictly Read-Only Message Lookup**: Resolution uses message lists, `GET /agent/v1/messages/:id`, and read-only search (`POST /agent/v1/search/page`, `GET /search/in-chat`, or `GET /search/stored`). It never invokes read-position, read-all, unread, acknowledgement, or other mark-read APIs. Candidates still require high-confidence timestamp/text/sender matching, and ambiguity fails closed.<br>消息定位只使用只读列表、详情和检索接口；`POST /search/page` 仅用于查询。绝不调用标已读接口，候选必须通过高置信度匹配，歧义直接失败。
+- **Bounded Emoji Media Proxy**: Catalog-derived allowlisting, strict key validation, redirect refusal, a 512 KiB response ceiling, and an image-only MIME allowlist prevent `/media` from becoming an arbitrary content proxy. Member and emoji responses are field-filtered and scrubbed by `SecretRegistry`.<br>表情字节代理采用目录白名单、严格 key 校验、禁止重定向、512 KiB 上限和图片 MIME 白名单；成员与表情响应均按字段过滤并脱敏。
 
 ## MCP Tools & Write Safety / MCP 工具与写操作安全
 
@@ -201,9 +233,9 @@ npm test
 `npm test` runs:
 1. `npm run typecheck` (`tsc --noEmit`)
 2. `npm run build` (esbuild self-contained ESM bundles + atomic `dist/` swap)
-3. `npm run validate` (manifest, `dist/` layout, standalone copy, market entry, zero runtime deps)
-4. `npm run test:unit` (anchor matching, strict attachment/base64 limits, `timingSafeEqual` auth, `0600` storage, cache LRU, dashboard helpers)
-5. `npm run test:integration` (Mock Open Lark end-to-end coverage for attachments, binary files, chat/thread quote routing, reaction add/remove, real position pagination, deep read-only search and fail-closed behavior, all 35 MCP tools, redaction/truncation, packaging, and legacy v1 manifest compatibility)
+3. `npm run validate` (manifest, exact built `status.features`, `dist/` layout, standalone copy, market entry, zero runtime deps)
+4. `npm run test:unit` (anchor matching, strict attachment/base64/inline-ID limits, emoji/member wire fixtures, mention/emoji text filtering, `timingSafeEqual` auth, `0600` storage, cache LRU, dashboard helpers)
+5. `npm run test:integration` (strict Mock Open Lark end-to-end coverage for 684-entry emoji catalogs, member list/search, fail-closed media proxying, inline rich/Markdown/Post sending, attachments, binary files, chat/thread quote routing, reaction add/remove, real position pagination, deep read-only search, all 35 MCP tools, redaction/truncation, packaging, and legacy v1 manifest compatibility)
 
 ---
 

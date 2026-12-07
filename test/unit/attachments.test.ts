@@ -54,9 +54,19 @@ describe('imUserBridge attachment validation', () => {
       file: true,
       quote: true,
       react: true,
+      mentions: true,
+      emojis: true,
+      richText: true,
+      postTitle: true,
+      inlineImages: true,
       maxImageBytes: 7 * 1024 * 1024,
       maxFileBytes: 20 * 1024 * 1024,
       maxAttachments: 5,
+      endpoints: {
+        members: '/botmux/im-user-bridge/members',
+        emojis: '/botmux/im-user-bridge/emojis',
+        media: '/botmux/im-user-bridge/media',
+      },
     });
     assert.equal(IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES, 25 * 1024 * 1024);
   });
@@ -102,6 +112,38 @@ describe('imUserBridge attachment validation', () => {
       ),
       400,
       'too_many_attachments',
+    );
+  });
+
+  it('accepts safe inline image IDs and rejects malformed, duplicate, or file-scoped IDs', () => {
+    const uuid = '123e4567-e89b-42d3-a456-426614174000';
+    const valid = validateImUserBridgeAttachments([
+      attachment({ inlineId: uuid }),
+      attachment({ inlineId: 'safe_image-001' }),
+    ]);
+    assert.equal(valid[0]?.inlineId, uuid);
+    assert.equal(valid[1]?.inlineId, 'safe_image-001');
+    for (const inlineId of ['short', 'contains/slash-001', 'contains..dot-001', 'a'.repeat(65), '']) {
+      expectProtocolError(
+        () => validateImUserBridgeAttachments([attachment({ inlineId })]),
+        400,
+        'invalid_attachment_inline_id',
+      );
+    }
+    expectProtocolError(
+      () => validateImUserBridgeAttachments([
+        attachment({ kind: 'file', mimeType: 'application/octet-stream', inlineId: 'safe_file-001' }),
+      ]),
+      400,
+      'invalid_attachment_inline_id',
+    );
+    expectProtocolError(
+      () => validateImUserBridgeAttachments([
+        attachment({ inlineId: 'duplicate-001' }),
+        attachment({ inlineId: 'duplicate-001' }),
+      ]),
+      400,
+      'invalid_attachment_inline_id',
     );
   });
 
