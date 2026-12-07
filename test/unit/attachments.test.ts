@@ -115,15 +115,23 @@ describe('imUserBridge attachment validation', () => {
     );
   });
 
-  it('accepts safe inline image IDs and rejects malformed, duplicate, or file-scoped IDs', () => {
+  it('accepts only UUID inline image IDs and rejects malformed, duplicate, or file-scoped IDs', () => {
     const uuid = '123e4567-e89b-42d3-a456-426614174000';
+    const secondUuid = '123e4567-e89b-52d3-a456-426614174001';
     const valid = validateImUserBridgeAttachments([
       attachment({ inlineId: uuid }),
-      attachment({ inlineId: 'safe_image-001' }),
+      attachment({ inlineId: secondUuid }),
     ]);
     assert.equal(valid[0]?.inlineId, uuid);
-    assert.equal(valid[1]?.inlineId, 'safe_image-001');
-    for (const inlineId of ['short', 'contains/slash-001', 'contains..dot-001', 'a'.repeat(65), '']) {
+    assert.equal(valid[1]?.inlineId, secondUuid);
+    for (const inlineId of [
+      'short',
+      'safe_image-001',
+      'contains/slash-001',
+      'contains..dot-001',
+      'a'.repeat(65),
+      '',
+    ]) {
       expectProtocolError(
         () => validateImUserBridgeAttachments([attachment({ inlineId })]),
         400,
@@ -132,15 +140,15 @@ describe('imUserBridge attachment validation', () => {
     }
     expectProtocolError(
       () => validateImUserBridgeAttachments([
-        attachment({ kind: 'file', mimeType: 'application/octet-stream', inlineId: 'safe_file-001' }),
+        attachment({ kind: 'file', mimeType: 'application/octet-stream', inlineId: uuid }),
       ]),
       400,
       'invalid_attachment_inline_id',
     );
     expectProtocolError(
       () => validateImUserBridgeAttachments([
-        attachment({ inlineId: 'duplicate-001' }),
-        attachment({ inlineId: 'duplicate-001' }),
+        attachment({ inlineId: uuid }),
+        attachment({ inlineId: uuid }),
       ]),
       400,
       'invalid_attachment_inline_id',

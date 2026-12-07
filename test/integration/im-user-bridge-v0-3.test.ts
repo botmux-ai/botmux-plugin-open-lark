@@ -428,7 +428,7 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
   });
 
   it('sends inline images, exact mentions, native emojis, and a post title in one idempotent chat message', async () => {
-    const inlineId = 'inline-image-001';
+    const inlineId = '123e4567-e89b-42d3-a456-426614174010';
     const text = `Hello @Member One @所有人 [OK] ${INLINE}${inlineId}${INLINE}`;
     const body = {
       chatId: 'oc_v03_group',
@@ -522,7 +522,7 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
     assert.equal(quoted.body.text, markdownText);
     assert.deepEqual(quoted.body.mentions, []);
 
-    const threadId = 'thread-inline-001';
+    const threadId = '123e4567-e89b-42d3-a456-426614174020';
     const threadText = `Thread image ${INLINE}${threadId}${INLINE}`;
     const thread = await bridgeCall({
       port: service.port,
@@ -585,7 +585,7 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
     assert.equal(mock.sentMessages[1]?.body.editorType, 'rich');
     assert.equal(mock.sentMessages[1]?.body.title, 'Rich title');
 
-    const unmatchedInlineId = 'unused-inline-001';
+    const unmatchedInlineId = '123e4567-e89b-42d3-a456-426614174030';
     const legacy = await bridgeCall({
       port: service.port,
       method: 'POST',
@@ -599,9 +599,11 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
     });
     assert.equal(legacy.status, 200, legacy.rawText);
     const legacyMessage = mock.sentMessages[2]!;
+    const fallbackImageId = String((legacyMessage.body.images as Array<Record<string, unknown>>)[0]?.id);
     assert.equal(legacyMessage.body.editorType, 'rich');
-    assert.equal(legacyMessage.body.text, `No inline placeholder\n${INLINE}image-1${INLINE}`);
-    assert.equal((legacyMessage.body.images as Array<Record<string, unknown>>)[0]?.id, 'image-1');
+    assert.match(fallbackImageId, UUID_V5_RE);
+    assert.notEqual(fallbackImageId, unmatchedInlineId);
+    assert.equal(legacyMessage.body.text, `No inline placeholder\n${INLINE}${fallbackImageId}${INLINE}`);
   });
 
   it('rejects invalid editor, title, mention, emoji, and inlineId inputs before any upstream write', async () => {
@@ -615,6 +617,12 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
         scope: 'chat',
         text: `Bad ${INLINE}bad/id${INLINE}`,
         attachments: [imageAttachment('bad/id')],
+      },
+      {
+        chatId: 'oc_v03_group',
+        scope: 'chat',
+        text: 'Legacy non-UUID inline IDs are rejected',
+        attachments: [imageAttachment('inline-image-001')],
       },
     ];
     for (const body of invalidBodies) {

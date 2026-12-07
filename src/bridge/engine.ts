@@ -1023,10 +1023,18 @@ export class ImUserBridgeEngine {
           ? `${INLINE_IMAGE_MARKER}${image.inlineId}${INLINE_IMAGE_MARKER}`
           : '';
         const isInline = Boolean(inlineMarker && opts.text.includes(inlineMarker));
-        let id = isInline ? image.inlineId! : `image-${index + 1}`;
-        if (!isInline) {
-          let suffix = index + 1;
-          while (usedImageIds.has(id)) id = `image-${++suffix}`;
+        let id: string;
+        if (isInline) {
+          id = image.inlineId!;
+        } else {
+          let collision = 0;
+          do {
+            id = this.deriveClientId(
+              opts.clientIdSeed,
+              `image-reference-${index + 1}${collision ? `-${collision}` : ''}`,
+            );
+            collision += 1;
+          } while (usedImageIds.has(id));
           usedImageIds.add(id);
         }
         const key = await opts.client.uploadImage({

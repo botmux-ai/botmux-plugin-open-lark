@@ -15,7 +15,6 @@ const MIME_RE =
   /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 const UNSAFE_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f\x7f]/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SAFE_INLINE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 function isBase64Char(code: number): boolean {
   return (
@@ -186,11 +185,11 @@ export function validateImUserBridgeAttachments(
       if (
         kind !== 'image' ||
         typeof attachment.inlineId !== 'string' ||
-        (!UUID_RE.test(attachment.inlineId) && !SAFE_INLINE_ID_RE.test(attachment.inlineId))
+        !UUID_RE.test(attachment.inlineId)
       ) {
         return invalid(
           'invalid_attachment_inline_id',
-          `Attachment ${index + 1} inlineId must be a UUID or safe 8..64 character ID on an image.`,
+          `Attachment ${index + 1} inlineId must be a valid UUID on an image.`,
         );
       }
       inlineId = attachment.inlineId;

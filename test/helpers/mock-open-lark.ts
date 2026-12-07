@@ -45,6 +45,7 @@ interface MockResponse {
 }
 
 const UUID_V5_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ISO_DATE_TIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -363,12 +364,12 @@ export class MockOpenLarkServer {
       for (const image of (body.images as unknown[] | undefined) ?? []) {
         if (
           !isRecord(image) || !hasOnlyKeys(image, ['id', 'key', 'name', 'width', 'height']) ||
-          typeof image.id !== 'string' || !image.id ||
+          typeof image.id !== 'string' || !UUID_RE.test(image.id) ||
           typeof image.key !== 'string' || !image.key ||
           typeof image.name !== 'string' || !image.name ||
           !body.text.includes(`￼${image.id}￼`)
         ) {
-          return fail('IMAGE_NOT_IN_TEXT', 'every inline image must have a matching object placeholder');
+          return fail('IMAGE_NOT_IN_TEXT', 'every image needs a UUID id and matching object-placeholder');
         }
       }
     }

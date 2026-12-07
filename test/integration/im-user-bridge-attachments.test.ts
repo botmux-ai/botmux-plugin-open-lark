@@ -11,6 +11,7 @@ import { loopbackHttpRequest } from '../../src/openlark/client.ts';
 import { MAX_BRIDGE_SEND_BODY_BYTES } from '../../src/security/auth.ts';
 import { IM_USER_BRIDGE_FEATURES } from '../../src/types.ts';
 import { MockOpenLarkServer } from '../helpers/mock-open-lark.ts';
+import { deriveStableClientId } from '../../src/bridge/client-id.ts';
 
 const BRIDGE_TOKEN = 'host-bridge-shared-secret-token-attachments-0123456789';
 const AGENT_TOKEN = 'ol_attachment_agent_secret_token_must_not_leak_99887766';
@@ -168,14 +169,18 @@ describe('imUserBridge attachments, quote replies, and reaction safety', () => {
     assert.equal(mock.sentImages.length, 0);
     assert.equal(mock.sentMessages.length, 1);
     const rich = mock.sentMessages[0]!;
+    const expectedImageIds = [
+      deriveStableClientId('attachment-rich-images-001', 'image-reference-1'),
+      deriveStableClientId('attachment-rich-images-001', 'image-reference-2'),
+    ];
     assert.equal(rich.kind, 'chat');
     assert.match(String(rich.body.text), /^@ReviewBot Caption\n/);
-    assert.ok(String(rich.body.text).includes('￼image-1￼'));
-    assert.ok(String(rich.body.text).includes('￼image-2￼'));
+    assert.ok(String(rich.body.text).includes(`￼${expectedImageIds[0]}￼`));
+    assert.ok(String(rich.body.text).includes(`￼${expectedImageIds[1]}￼`));
     assert.deepEqual(rich.body.mentions, [{ userId: '7009998887776665551', name: 'ReviewBot' }]);
     const images = rich.body.images as Array<Record<string, unknown>>;
     assert.equal(images.length, 2);
-    assert.deepEqual(images.map(image => image.id), ['image-1', 'image-2']);
+    assert.deepEqual(images.map(image => image.id), expectedImageIds);
     assert.deepEqual(images.map(image => image.key), mock.uploadedImages.map(upload => upload.key));
     assert.equal(images[0]?.width, 640);
     assert.equal(images[0]?.height, 480);
