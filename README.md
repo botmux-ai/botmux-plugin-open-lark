@@ -51,7 +51,7 @@ botmux plugin install @botmux-ai/plugin-open-lark
 English:
 
 ```bash
-VERSION="0.2.0"
+VERSION="0.3.0"
 REPO="botmux-ai/botmux-plugin-open-lark"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 TGZ="botmux-ai-plugin-open-lark-${VERSION}.tgz"
@@ -70,7 +70,7 @@ test -n "${EXPECTED}" \
 中文（通过 GitHub Release 离线/镜像安装并校验 SRI 完整性）：
 
 ```bash
-VERSION="0.2.0"
+VERSION="0.3.0"
 REPO="botmux-ai/botmux-plugin-open-lark"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 TGZ="botmux-ai-plugin-open-lark-${VERSION}.tgz"
