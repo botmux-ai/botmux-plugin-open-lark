@@ -54,6 +54,7 @@ describe('imUserBridge attachment validation', () => {
       file: true,
       quote: true,
       react: true,
+      inboundPoll: true,
       mentions: true,
       emojis: true,
       richText: true,

@@ -1,0 +1,104 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clampInboundLimit,
+  clampInboundWaitSec,
+  inboundPollTimeoutMs,
+  parseOpenLarkInboundMessage,
+} from '../../src/openlark/client.ts';
+
+describe('inbound Open Lark message parsing and long-poll bounds', () => {
+  it('preserves mention-prefixed command text and parses Lark parts plus nested mention IDs', () => {
+    const message = parseOpenLarkInboundMessage({
+      messageId: '7620761272321400001',
+      feedId: '7620761272321400002',
+      openMessageId: 'om_inbound_0001',
+      createTimeMs: 1764501000000,
+      sender: { userId: '700-other', openId: 'ou_other', name: 'Alice', userType: 'user' },
+      chatType: 'group',
+      chatMode: 'topic',
+      isExternal: false,
+      rootMessageId: '7620761272321400000',
+      parentMessageId: '7620761272321399999',
+      threadId: 'thread-1',
+      mentions: [
+        {
+          key: '@_user_1',
+          id: { user_id: '700-self', open_id: 'ou_self', union_id: 'on_self' },
+          name: '申晗',
+        },
+      ],
+      parts: [
+        { type: 'mention', text: '@申晗', userId: '700-self', name: '申晗' },
+        { type: 'text', text: ' /botmux hi\u0000' },
+        { type: 'file', fileKey: 'file-private-key' },
+      ],
+    });
+    assert.ok(message);
+    assert.equal(message.text, '@申晗 /botmux hi');
+    assert.equal(message.hasFullContent, true);
+    assert.equal(message.hasAttachments, true);
+    assert.deepEqual(message.mentions, [
+      {
+        key: '@_user_1',
+        userId: '700-self',
+        openId: 'ou_self',
+        unionId: 'on_self',
+        name: '申晗',
+      },
+    ]);
+    assert.equal(message.senderUserId, '700-other');
+    assert.equal(message.senderOpenId, 'ou_other');
+    assert.equal(message.rootMessageId, '7620761272321400000');
+    assert.equal(message.parentMessageId, '7620761272321399999');
+    assert.equal(message.conversation?.chatMode, 'topic');
+    assert.equal(message.conversation?.isExternal, false);
+  });
+
+  it('synthesizes missing mention text and degrades to a sanitized preview without parts', () => {
+    const fromParts = parseOpenLarkInboundMessage({
+      messageId: '1001',
+      parts: [
+        { type: 'at', user_id: '700-self', name: '申晗' },
+        { type: 'text', text: ' /botmux status' },
+      ],
+    });
+    assert.equal(fromParts?.text, '@申晗 /botmux status');
+    assert.equal(fromParts?.mentions[0]?.userId, '700-self');
+
+    const preview = parseOpenLarkInboundMessage({
+      messageId: '1002',
+      textPreview: '@申晗 /botmux hi\u0007',
+    });
+    assert.equal(preview?.text, '@申晗 /botmux hi');
+    assert.equal(preview?.hasFullContent, false);
+  });
+
+  it('recognizes system, recalled, deleted, and bot messages without exposing raw content fields', () => {
+    const system = parseOpenLarkInboundMessage({ messageId: '1', messageTypeName: 'SYSTEM' });
+    const recalled = parseOpenLarkInboundMessage({ messageId: '2', recalled: true });
+    const deleted = parseOpenLarkInboundMessage({ messageId: '3', changeType: 'message_delete' });
+    const bot = parseOpenLarkInboundMessage({
+      messageId: '4',
+      sender: { id: 'bot-1', userType: 'agent', name: 'Automation' },
+    });
+    assert.equal(system?.isSystem, true);
+    assert.equal(recalled?.isRemoved, true);
+    assert.equal(deleted?.isRemoved, true);
+    assert.equal(bot?.senderType, 'bot');
+    assert.equal('parts' in (bot as unknown as Record<string, unknown>), false);
+    assert.equal('attachments' in (bot as unknown as Record<string, unknown>), false);
+  });
+
+  it('clamps poll controls and always leaves a ten-second HTTP timeout margin', () => {
+    assert.equal(clampInboundWaitSec(undefined), 20);
+    assert.equal(clampInboundWaitSec(-4), 0);
+    assert.equal(clampInboundWaitSec(99), 25);
+    assert.equal(clampInboundLimit(undefined), 30);
+    assert.equal(clampInboundLimit(0), 1);
+    assert.equal(clampInboundLimit(500), 50);
+    assert.equal(inboundPollTimeoutMs(0), 10_000);
+    assert.equal(inboundPollTimeoutMs(20), 30_000);
+    assert.equal(inboundPollTimeoutMs(25), 35_000);
+  });
+});

@@ -8,8 +8,11 @@ import type {
   OpenLarkConversationInfo,
   OpenLarkEmojiCatalog,
   OpenLarkEmojiCatalogItem,
+  OpenLarkInboundMention,
+  OpenLarkInboundMessage,
   OpenLarkMemberItem,
   OpenLarkMention,
+  OpenLarkMessageChange,
   OpenLarkMessageItem,
 } from '../types.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
@@ -339,6 +342,342 @@ function extractMessageText(raw: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function pickBoolean(...candidates: unknown[]): boolean | undefined {
+  for (const value of candidates) {
+    if (typeof value === 'boolean') return value;
+  }
+  return undefined;
+}
+
+export function cleanInboundMessageText(value: string | undefined): string {
+  if (!value) return '';
+  return value
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+    .trim();
+}
+
+function normalizeInboundSenderType(...values: unknown[]): 'user' | 'bot' | 'system' | undefined {
+  for (const value of values) {
+    const normalized = pickString(value)?.toLowerCase();
+    if (!normalized) continue;
+    if (['bot', 'agent', 'app', 'application'].includes(normalized)) return 'bot';
+    if (normalized === 'system') return 'system';
+    if (['user', 'person', 'human'].includes(normalized)) return 'user';
+  }
+  return undefined;
+}
+
+function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
+  const rec = asRecord(value);
+  if (!rec) return null;
+  const nestedMention = asRecord(rec.mention);
+  const source = nestedMention ? { ...rec, ...nestedMention } : rec;
+  const idObject = asRecord(source.id) ?? asRecord(source.user) ?? asRecord(source.userInfo);
+  const plainId = pickString(source.id);
+  const userId = pickString(
+    source.userId,
+    source.user_id,
+    idObject?.userId,
+    idObject?.user_id,
+    plainId && !plainId.startsWith('ou_') && !plainId.startsWith('on_') ? plainId : undefined,
+  );
+  const openId = pickString(
+    source.openId,
+    source.open_id,
+    idObject?.openId,
+    idObject?.open_id,
+    plainId?.startsWith('ou_') ? plainId : undefined,
+  );
+  const unionId = pickString(
+    source.unionId,
+    source.union_id,
+    idObject?.unionId,
+    idObject?.union_id,
+    plainId?.startsWith('on_') ? plainId : undefined,
+  );
+  const text = pickString(source.text);
+  const name = pickString(
+    source.name,
+    source.userName,
+    source.user_name,
+    source.displayName,
+    source.display_name,
+    idObject?.name,
+    text?.startsWith('@') ? text.slice(1) : undefined,
+  );
+  const key = pickString(source.key, source.mentionKey, source.mention_key);
+  if (!userId && !openId && !unionId && !name && !key) return null;
+  const isSelf = pickBoolean(source.isSelf, source.is_self, source.isMine, source.is_mine) === true;
+  return {
+    ...(key ? { key } : {}),
+    ...(userId ? { userId } : {}),
+    ...(openId ? { openId } : {}),
+    ...(unionId ? { unionId } : {}),
+    ...(name ? { name } : {}),
+    ...(isSelf ? { isSelf: true } : {}),
+  };
+}
+
+function parseConversationInfo(
+  value: unknown,
+  fallbackFeedId?: string,
+): OpenLarkConversationInfo | null {
+  const unwrapped = unwrapData(value);
+  const nested = asRecord(unwrapped.conversation) ?? asRecord(unwrapped.chat);
+  const rec = nested ? { ...unwrapped, ...nested } : unwrapped;
+  const feedId = pickNumericId(
+    rec.feedId,
+    rec.feed_id,
+    rec.conversationId,
+    rec.conversation_id,
+    rec.chatId,
+    rec.chat_id,
+    rec.id,
+  ) ?? fallbackFeedId;
+  if (!feedId) return null;
+  const chatType = pickString(rec.chatType, rec.chat_type, rec.type)?.toLowerCase();
+  const chatMode = pickString(rec.chatMode, rec.chat_mode)?.toLowerCase();
+  const openChatId = pickString(
+    rec.openChatId,
+    rec.open_chat_id,
+    rec.openChatID,
+    typeof rec.chatId === 'string' && rec.chatId.startsWith('oc_') ? rec.chatId : undefined,
+    typeof rec.chat_id === 'string' && rec.chat_id.startsWith('oc_') ? rec.chat_id : undefined,
+  );
+  const direct =
+    chatMode === 'direct' ||
+    chatMode === 'p2p' ||
+    chatType === 'p2p' ||
+    chatType === 'dm' ||
+    chatType === 'direct' ||
+    chatType === 'single';
+  const explicitP2p = pickBoolean(rec.isP2p, rec.is_p2p);
+  const isP2p = explicitP2p ?? (direct ? true : chatType === 'group' ? false : undefined);
+  const memberCount =
+    typeof rec.memberCount === 'number' && Number.isFinite(rec.memberCount)
+      ? rec.memberCount
+      : typeof rec.member_count === 'number' && Number.isFinite(rec.member_count)
+        ? rec.member_count
+        : undefined;
+  const name = pickString(rec.name, rec.title, rec.displayName, rec.display_name);
+  const isExternal = pickBoolean(rec.isExternal, rec.is_external, rec.external);
+  return {
+    feedId,
+    ...(openChatId ? { openChatId } : {}),
+    ...(chatType ? { chatType } : {}),
+    ...(chatMode ? { chatMode } : {}),
+    ...(isP2p !== undefined ? { isP2p } : {}),
+    ...(isExternal !== undefined ? { isExternal } : {}),
+    ...(memberCount !== undefined ? { memberCount } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+function extractInboundText(rec: Record<string, unknown>): string | undefined {
+  if (Array.isArray(rec.parts)) {
+    const chunks: string[] = [];
+    for (const value of rec.parts) {
+      const part = asRecord(value);
+      if (!part) continue;
+      const text = typeof part.text === 'string' ? part.text : undefined;
+      if (text !== undefined) {
+        chunks.push(text);
+        continue;
+      }
+      const type = pickString(part.type, part.kind, part.partType, part.part_type)?.toLowerCase();
+      if (type === 'mention' || type === 'at' || part.mention) {
+        const mention = parseInboundMention(part);
+        if (mention?.name) chunks.push(`@${mention.name}`);
+      }
+    }
+    const fromParts = cleanInboundMessageText(chunks.join(''));
+    if (fromParts) return fromParts;
+  }
+  return cleanInboundMessageText(extractMessageText(rec)) || undefined;
+}
+
+/** Parse the richer read-only message shape used by changes and message-detail routes. */
+export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMessage | null {
+  const unwrapped = unwrapData(value);
+  const nested = asRecord(unwrapped.message) ?? asRecord(unwrapped.item);
+  const rec = nested ? { ...unwrapped, ...nested } : unwrapped;
+  const messageId = pickNumericId(rec.messageId, rec.message_id, rec.id);
+  if (!messageId) return null;
+  const conversation = parseConversationInfo(rec);
+  const feedId = pickNumericId(
+    rec.feedId,
+    rec.feed_id,
+    rec.conversationId,
+    rec.conversation_id,
+  ) ?? conversation?.feedId;
+  const sender = asRecord(rec.sender) ?? asRecord(rec.author) ?? asRecord(rec.from) ?? {};
+  const senderPlainId = pickString(sender.id);
+  const senderUserId = pickString(
+    rec.senderUserId,
+    rec.sender_user_id,
+    rec.senderId,
+    rec.sender_id,
+    sender.userId,
+    sender.user_id,
+    senderPlainId && !senderPlainId.startsWith('ou_') && !senderPlainId.startsWith('on_')
+      ? senderPlainId
+      : undefined,
+  );
+  const senderOpenId = pickString(
+    rec.senderOpenId,
+    rec.sender_open_id,
+    sender.openId,
+    sender.open_id,
+    senderPlainId?.startsWith('ou_') ? senderPlainId : undefined,
+  );
+  const senderUnionId = pickString(
+    rec.senderUnionId,
+    rec.sender_union_id,
+    sender.unionId,
+    sender.union_id,
+    senderPlainId?.startsWith('on_') ? senderPlainId : undefined,
+  );
+  const senderName = pickString(
+    rec.senderName,
+    rec.sender_name,
+    sender.name,
+    sender.displayName,
+    sender.display_name,
+  );
+  const senderType = normalizeInboundSenderType(
+    rec.senderType,
+    rec.sender_type,
+    sender.senderType,
+    sender.sender_type,
+    sender.userType,
+    sender.user_type,
+    sender.type,
+    pickBoolean(rec.isBot, rec.is_bot, sender.isBot, sender.is_bot) === true ? 'bot' : undefined,
+  );
+  const messageTypeName = pickString(
+    rec.messageTypeName,
+    rec.message_type_name,
+    rec.messageType,
+    rec.message_type,
+  );
+  const stateText = [
+    rec.action,
+    rec.status,
+    rec.changeType,
+    rec.change_type,
+    rec.eventType,
+    rec.event_type,
+  ].map(value => pickString(value)?.toLowerCase() ?? '').join(' ');
+  const isRemoved =
+    pickBoolean(
+      rec.isRemoved,
+      rec.is_removed,
+      rec.deleted,
+      rec.isDeleted,
+      rec.is_deleted,
+      rec.revoked,
+      rec.isRevoked,
+      rec.is_revoked,
+      rec.recalled,
+      rec.isRecalled,
+      rec.is_recalled,
+      rec.withdrawn,
+      rec.isWithdrawn,
+      rec.is_withdrawn,
+    ) === true || /delete|recall|revoke|withdraw/.test(stateText);
+  const isSystem =
+    pickBoolean(rec.isSystem, rec.is_system) === true ||
+    messageTypeName?.trim().toUpperCase() === 'SYSTEM' ||
+    senderType === 'system';
+
+  const mentions: OpenLarkInboundMention[] = [];
+  const mentionKeys = new Set<string>();
+  const addMention = (mention: OpenLarkInboundMention | null) => {
+    if (!mention) return;
+    const key = mention.userId
+      ? `user:${mention.userId}`
+      : mention.openId
+        ? `open:${mention.openId}`
+        : mention.unionId
+          ? `union:${mention.unionId}`
+          : mention.key
+            ? `key:${mention.key}`
+            : `name:${mention.name ?? ''}`;
+    if (mentionKeys.has(key)) return;
+    mentionKeys.add(key);
+    mentions.push(mention);
+  };
+  const rawMentions = Array.isArray(rec.mentions)
+    ? rec.mentions
+    : Array.isArray(rec.mentionList)
+      ? rec.mentionList
+      : [];
+  for (const mention of rawMentions) addMention(parseInboundMention(mention));
+  const parts = Array.isArray(rec.parts) ? rec.parts : [];
+  for (const value of parts) {
+    const part = asRecord(value);
+    if (!part) continue;
+    const type = pickString(part.type, part.kind, part.partType, part.part_type)?.toLowerCase();
+    if (type === 'mention' || type === 'at' || part.mention) {
+      addMention(parseInboundMention(part));
+    }
+  }
+  const attachmentPart = parts.some(value => {
+    const part = asRecord(value);
+    if (!part) return false;
+    const type = pickString(part.type, part.kind, part.partType, part.part_type)?.toLowerCase();
+    return Boolean(
+      part.imageKey || part.image_key || part.fileKey || part.file_key ||
+      (type && ['image', 'file', 'audio', 'video', 'media', 'attachment', 'sticker'].includes(type)),
+    );
+  });
+  const hasAttachments =
+    pickBoolean(rec.hasAttachments, rec.has_attachments) === true ||
+    (Array.isArray(rec.attachments) && rec.attachments.length > 0) ||
+    attachmentPart ||
+    ['IMAGE', 'FILE', 'AUDIO', 'VIDEO', 'MEDIA'].includes(messageTypeName?.trim().toUpperCase() ?? '');
+  const openMessageId = pickString(rec.openMessageId, rec.open_message_id);
+  const createTimeMs = normalizeTimestampMs(
+    rec.createTimeMs ?? rec.create_time_ms ?? rec.createTime ?? rec.create_time ??
+      rec.timestampMs ?? rec.timestamp ?? rec.createdAt ?? rec.created_at,
+  );
+  const rootMessageId = pickString(
+    rec.rootMessageId,
+    rec.root_message_id,
+    rec.rootId,
+    rec.root_id,
+    rec.threadRootId,
+    rec.thread_root_id,
+  );
+  const parentMessageId = pickString(rec.parentMessageId, rec.parent_message_id, rec.parentId, rec.parent_id);
+  const threadId = pickString(rec.threadId, rec.thread_id);
+  return {
+    messageId,
+    ...(feedId ? { feedId } : {}),
+    ...(openMessageId ? { openMessageId } : {}),
+    ...(createTimeMs !== undefined ? { createTimeMs } : {}),
+    ...(senderUserId ? { senderUserId } : {}),
+    ...(senderOpenId ? { senderOpenId } : {}),
+    ...(senderUnionId ? { senderUnionId } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(senderType ? { senderType } : {}),
+    ...(pickBoolean(rec.isMine, rec.is_mine, sender.isMine, sender.is_mine) !== undefined
+      ? { isMine: pickBoolean(rec.isMine, rec.is_mine, sender.isMine, sender.is_mine) }
+      : {}),
+    isSystem,
+    isRemoved,
+    ...(extractInboundText(rec) !== undefined ? { text: extractInboundText(rec) } : {}),
+    mentions,
+    hasAttachments,
+    hasFullContent: Array.isArray(rec.parts),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(parentMessageId ? { parentMessageId } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(conversation ? { conversation } : {}),
+  };
+}
+
 function parseOpenLarkMessageRecord(value: unknown): OpenLarkMessageItem | null {
   const original = asRecord(value);
   if (!original) return null;
@@ -433,6 +772,27 @@ export interface OpenLarkClientOptions {
   token: string;
   accountIndex?: number;
   registry?: SecretRegistry;
+}
+
+export interface PollMessageChangesResult {
+  changes: OpenLarkMessageChange[];
+  cursor: string;
+  more: boolean;
+}
+
+export const INBOUND_DEFAULT_WAIT_SEC = 20;
+export const INBOUND_DEFAULT_LIMIT = 30;
+
+export function clampInboundWaitSec(value: number | undefined): number {
+  return Math.min(25, Math.max(0, Math.trunc(value ?? INBOUND_DEFAULT_WAIT_SEC)));
+}
+
+export function clampInboundLimit(value: number | undefined): number {
+  return Math.min(50, Math.max(1, Math.trunc(value ?? INBOUND_DEFAULT_LIMIT)));
+}
+
+export function inboundPollTimeoutMs(waitSec: number | undefined): number {
+  return (clampInboundWaitSec(waitSec) + 10) * 1_000;
 }
 
 export interface ListMessagesResult {
@@ -767,13 +1127,23 @@ export class OpenLarkClient {
       return { authenticated: false, user: null, raw: unwrapped };
     }
 
-    const id = pickString(
-      userObj.id,
+    const genericId = pickString(userObj.id);
+    const userId = pickString(
       userObj.userId,
       userObj.user_id,
+      genericId && /^\d+$/.test(genericId) ? genericId : undefined,
+    );
+    const openId = pickString(
       userObj.openId,
       userObj.open_id,
+      genericId?.startsWith('ou_') ? genericId : undefined,
     );
+    const unionId = pickString(
+      userObj.unionId,
+      userObj.union_id,
+      genericId?.startsWith('on_') ? genericId : undefined,
+    );
+    const id = userId ?? openId ?? unionId ?? genericId;
     const name = pickString(
       userObj.name,
       userObj.displayName,
@@ -782,6 +1152,7 @@ export class OpenLarkClient {
       userObj.en_name,
       userObj.nickname,
     );
+    const email = pickString(userObj.email, userObj.mail);
     const avatarUrl = pickString(userObj.avatarUrl, userObj.avatar_url, userObj.avatar);
 
     if (!id && !name) {
@@ -793,6 +1164,10 @@ export class OpenLarkClient {
       user: {
         id: id ?? name ?? 'open-lark-user',
         name: name ?? id ?? 'Open Lark User',
+        ...(userId ? { userId } : {}),
+        ...(openId ? { openId } : {}),
+        ...(unionId ? { unionId } : {}),
+        ...(email ? { email } : {}),
         ...(avatarUrl ? { avatarUrl } : {}),
       },
       raw: unwrapped,
@@ -808,51 +1183,36 @@ export class OpenLarkClient {
       path: `/agent/v1/conversations/open-chat/${encodeURIComponent(openChatId)}`,
       timeoutMs: opts?.timeoutMs ?? 8_000,
     });
-    const unwrapped = unwrapData(json);
-    const conv = asRecord(unwrapped.conversation) ?? unwrapped;
-    const feedId = pickNumericId(
-      conv.feedId,
-      conv.feed_id,
-      conv.conversationId,
-      conv.conversation_id,
-      conv.chatId,
-      conv.chat_id,
-      conv.id,
-    );
-    if (!feedId) {
+    const info = parseConversationInfo(json);
+    if (!info) {
       throw new OpenLarkHttpError(
         404,
         'chat_not_found',
         `Open Lark did not return a numeric feedId for openChatId ${openChatId}`,
       );
     }
+    return { ...info, openChatId: info.openChatId ?? openChatId };
+  }
 
-    const chatType = pickString(conv.chatType, conv.chat_type, conv.type)?.toLowerCase();
-    const isP2p =
-      conv.isP2p === true ||
-      conv.is_p2p === true ||
-      chatType === 'p2p' ||
-      chatType === 'dm' ||
-      chatType === 'direct'
-        ? true
-        : conv.isP2p === false || conv.is_p2p === false
-          ? false
-          : undefined;
-    const memberCount =
-      typeof conv.memberCount === 'number'
-        ? conv.memberCount
-        : typeof conv.member_count === 'number'
-          ? conv.member_count
-          : undefined;
-
-    return {
-      feedId,
-      openChatId,
-      ...(chatType ? { chatType } : {}),
-      ...(isP2p !== undefined ? { isP2p } : {}),
-      ...(memberCount !== undefined ? { memberCount } : {}),
-      ...(pickString(conv.name, conv.title) ? { name: pickString(conv.name, conv.title) } : {}),
-    };
+  /** Strictly read-only conversation metadata used by inbound event enrichment. */
+  async getConversation(
+    feedId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<OpenLarkConversationInfo> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: `/agent/v1/conversations/${encodeURIComponent(feedId)}`,
+      timeoutMs: opts?.timeoutMs ?? 3_000,
+    });
+    const info = parseConversationInfo(json, feedId);
+    if (!info) {
+      throw new OpenLarkHttpError(
+        502,
+        'invalid_conversation_response',
+        'Open Lark conversation response did not include a valid feedId.',
+      );
+    }
+    return info;
   }
 
   /**
@@ -883,6 +1243,87 @@ export class OpenLarkClient {
       }
       throw err;
     }
+  }
+
+  /**
+   * Long-poll message changes without acknowledging, reading, pinning, or mutating anything.
+   * The only upstream operation performed here is GET /agent/v1/changes?kinds=message.
+   */
+  async pollMessageChanges(opts: {
+    cursor?: string;
+    since?: 'now';
+    waitSec?: number;
+    limit?: number;
+  }): Promise<PollMessageChangesResult> {
+    const waitSec = clampInboundWaitSec(opts.waitSec);
+    const limit = clampInboundLimit(opts.limit);
+    const cursor = opts.cursor?.trim() || undefined;
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: '/agent/v1/changes',
+      query: {
+        kinds: 'message',
+        ...(cursor ? { cursor } : { since: opts.since ?? 'now' }),
+        waitSec,
+        limit,
+      },
+      timeoutMs: inboundPollTimeoutMs(waitSec),
+    });
+    const unwrapped = unwrapData(json);
+    const rawList = Array.isArray(json)
+      ? json
+      : Array.isArray(unwrapped.changes)
+        ? unwrapped.changes
+        : Array.isArray(unwrapped.items)
+          ? unwrapped.items
+          : Array.isArray(unwrapped.events)
+            ? unwrapped.events
+            : Array.isArray(unwrapped.data)
+              ? unwrapped.data
+              : [];
+    const nextCursor = pickString(
+      unwrapped.nextCursor,
+      unwrapped.next_cursor,
+      unwrapped.cursor,
+      unwrapped.watermark,
+      unwrapped.watermarkCursor,
+      unwrapped.watermark_cursor,
+    );
+    if (!nextCursor) {
+      throw new OpenLarkHttpError(
+        502,
+        'invalid_changes_response',
+        'Open Lark changes response did not include a cursor.',
+      );
+    }
+    const changes: OpenLarkMessageChange[] = [];
+    for (const value of rawList) {
+      const rec = asRecord(value);
+      if (!rec) continue;
+      const message = parseOpenLarkInboundMessage(rec);
+      if (!message || message.isSystem || message.isRemoved) continue;
+      const nested = asRecord(rec.message) ?? asRecord(rec.item);
+      const changeId = pickString(
+        rec.changeId,
+        rec.change_id,
+        rec.eventId,
+        rec.event_id,
+        nested ? rec.id : undefined,
+      );
+      changes.push({ ...(changeId ? { changeId } : {}), message });
+    }
+    if (changes.length > limit) {
+      throw new OpenLarkHttpError(
+        502,
+        'invalid_changes_response',
+        `Open Lark returned ${changes.length} message changes above the requested limit ${limit}.`,
+      );
+    }
+    return {
+      changes,
+      cursor: nextCursor,
+      more: unwrapped.more === true || unwrapped.hasMore === true || unwrapped.has_more === true,
+    };
   }
 
   /**
@@ -1034,6 +1475,19 @@ export class OpenLarkClient {
       ...message,
       feedId: message.feedId ?? feedId,
     }));
+  }
+
+  /** Read-only full detail lookup for inbound parts, mentions, and attachments. */
+  async getMessageForInbound(
+    messageId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<OpenLarkInboundMessage | null> {
+    const { json } = await this.requestJson({
+      method: 'GET',
+      path: `/agent/v1/messages/${encodeURIComponent(messageId)}`,
+      timeoutMs: opts?.timeoutMs ?? 2_000,
+    });
+    return parseOpenLarkInboundMessage(json);
   }
 
   /** Read-only detail lookup used to hydrate a small number of search candidates. */

@@ -6,6 +6,11 @@ const MEDIUM_TIME_WINDOW_MS = 30_000;
 const AMBIGUITY_MARGIN = 15;
 const STOP_SCAN_OLDER_THAN_MS = 10 * 60_000;
 
+/** Numeric Open Lark provider IDs must pass through directly, never via om_ resolution. */
+export function isOpenLarkProviderMessageId(value: string): boolean {
+  return /^\d+$/.test(value);
+}
+
 export function normalizeAnchorTimeMs(anchor: MessageAnchor | undefined): number | undefined {
   if (!anchor) return undefined;
   const raw = anchor.createTimeMs ?? anchor.timestampMs ?? anchor.createdAt;

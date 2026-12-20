@@ -4,6 +4,10 @@ import type {
   ImUserBridgeEditorType,
   ImUserBridgeEmoji,
   ImUserBridgeEmojiCatalogResponse,
+  ImUserBridgeInboundEvent,
+  ImUserBridgeInboundMention,
+  ImUserBridgeInboundPollRequest,
+  ImUserBridgeInboundPollResponse,
   ImUserBridgeMembersRequest,
   ImUserBridgeMembersResponse,
   ImUserBridgeMention,
@@ -11,13 +15,16 @@ import type {
   ImUserBridgeReactResponse,
   ImUserBridgeSendRequest,
   ImUserBridgeSendResponse,
+  ImUserBridgeSelf,
   ImUserBridgeStatusResponse,
   LoadedPluginSettings,
   MentionBotConfig,
   MessageAnchor,
   OpenLarkConversationInfo,
   OpenLarkEmojiCatalogItem,
+  OpenLarkInboundMessage,
   OpenLarkMemberItem,
+  OpenLarkMessageChange,
   OpenLarkMessageItem,
   OpenLarkMention,
 } from '../types.ts';
@@ -26,10 +33,17 @@ import {
   OpenLarkClient,
   OpenLarkHttpError,
   OpenLarkNetworkError,
+  clampInboundLimit,
+  clampInboundWaitSec,
   type OpenLarkImageReference,
   type SendMessageResult,
 } from '../openlark/client.ts';
-import { findBestAnchorMatch, isPageOlderThanAnchor, normalizeAnchorTimeMs } from '../openlark/anchor.ts';
+import {
+  findBestAnchorMatch,
+  isOpenLarkProviderMessageId,
+  isPageOlderThanAnchor,
+  normalizeAnchorTimeMs,
+} from '../openlark/anchor.ts';
 import { PersistentIdCache, makeCacheNamespaceKey } from '../state/cache.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { BridgeProtocolError } from './errors.ts';
@@ -56,6 +70,10 @@ const MAX_SEARCH_HYDRATIONS = 6;
 const SEARCH_REQUEST_TIMEOUT_MS = 5_000;
 const HYDRATION_REQUEST_TIMEOUT_MS = 2_000;
 const EMOJI_CATALOG_TTL_MS = 10 * 60_000;
+const INBOUND_CONVERSATION_TTL_MS = 60_000;
+const INBOUND_SELF_TTL_MS = 60_000;
+const MAX_INBOUND_CONVERSATION_CACHE = 500;
+const INBOUND_ENRICH_CONCURRENCY = 4;
 const EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
 const INLINE_IMAGE_MARKER = '￼';
 const EDITOR_TYPES = new Set<ImUserBridgeEditorType>(['simple', 'rich', 'markdown', 'post']);
@@ -68,6 +86,16 @@ interface CachedEmojiCatalogEntry {
 
 interface CachedStatusEntry {
   value: ImUserBridgeStatusResponse;
+  expiresAt: number;
+}
+
+interface CachedInboundConversationEntry {
+  value: OpenLarkConversationInfo;
+  expiresAt: number;
+}
+
+interface CachedInboundSelfEntry {
+  value: BridgeUserInfo | null;
   expiresAt: number;
 }
 
@@ -89,6 +117,7 @@ export interface BridgeEngineOptions {
   statusCacheTtlMs?: number;
   emojiCacheTtlMs?: number;
   now?: () => number;
+  warn?: (message: string) => void;
 }
 
 function isDirectChatType(chatType: string | undefined): boolean {
@@ -256,6 +285,68 @@ export function validateAndFilterEmojis(
   return emojis;
 }
 
+function toSelfInfo(user: BridgeUserInfo | null): ImUserBridgeSelf | undefined {
+  if (!user) return undefined;
+  const userId = user.userId ?? (/^\d+$/.test(user.id) ? user.id : undefined);
+  const openId = user.openId ?? (user.id.startsWith('ou_') ? user.id : undefined);
+  const unionId = user.unionId ?? (user.id.startsWith('on_') ? user.id : undefined);
+  return {
+    ...(userId ? { userId } : {}),
+    ...(openId ? { openId } : {}),
+    ...(unionId ? { unionId } : {}),
+    ...(user.name ? { name: user.name } : {}),
+    ...(user.email ? { email: user.email } : {}),
+  };
+}
+
+function sameIdentity(a: ImUserBridgeSelf, b: ImUserBridgeSelf | undefined): boolean {
+  if (!b) return false;
+  return Boolean(
+    (a.userId && b.userId && a.userId === b.userId) ||
+    (a.openId && b.openId && a.openId === b.openId) ||
+    (a.unionId && b.unionId && a.unionId === b.unionId),
+  );
+}
+
+function mergeInboundMessages(
+  base: OpenLarkInboundMessage,
+  enriched: OpenLarkInboundMessage,
+): OpenLarkInboundMessage {
+  const isMine = base.isMine === true || enriched.isMine === true;
+  return {
+    ...base,
+    ...enriched,
+    feedId: enriched.feedId ?? base.feedId,
+    text: enriched.text ?? base.text,
+    mentions: enriched.mentions.length > 0 ? enriched.mentions : base.mentions,
+    hasAttachments: base.hasAttachments || enriched.hasAttachments,
+    hasFullContent: base.hasFullContent || enriched.hasFullContent,
+    isSystem: base.isSystem || enriched.isSystem,
+    isRemoved: base.isRemoved || enriched.isRemoved,
+    ...((base.isMine !== undefined || enriched.isMine !== undefined) ? { isMine } : {}),
+    conversation: { ...base.conversation, ...enriched.conversation },
+  };
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  concurrency: number,
+  mapper: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < values.length) {
+      const index = nextIndex++;
+      results[index] = await mapper(values[index]!);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, () => worker()),
+  );
+  return results;
+}
+
 export class ImUserBridgeEngine {
   private settings: LoadedPluginSettings;
   private client: OpenLarkClient | null = null;
@@ -265,9 +356,13 @@ export class ImUserBridgeEngine {
   private readonly statusReadyTtlMs: number;
   private readonly emojiCacheTtlMs: number;
   private readonly now: () => number;
+  private readonly warn: (message: string) => void;
 
   private statusCache: CachedStatusEntry | null = null;
   private lastKnownUser: BridgeUserInfo | null = null;
+  private inboundSelfCache: CachedInboundSelfEntry | null = null;
+  private readonly inboundConversationCache = new Map<string, CachedInboundConversationEntry>();
+  private readonly inboundConversationInFlight = new Map<string, Promise<OpenLarkConversationInfo>>();
   private readonly membersCache = new Map<string, CachedMembersEntry>();
   private emojiCatalogCache: CachedEmojiCatalogEntry | null = null;
   private emojiCatalogInFlight: Promise<CachedEmojiCatalogEntry> | null = null;
@@ -282,12 +377,18 @@ export class ImUserBridgeEngine {
     this.statusReadyTtlMs = opts.statusCacheTtlMs ?? STATUS_READY_CACHE_TTL_MS;
     this.emojiCacheTtlMs = opts.emojiCacheTtlMs ?? EMOJI_CATALOG_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
+    this.warn = opts.warn ?? (message => {
+      process.stderr.write(`[plugin-open-lark] WARN ${message}\n`);
+    });
     this.rebuildClient();
   }
 
   private rebuildClient(): void {
     this.statusCache = null;
     this.lastKnownUser = null;
+    this.inboundSelfCache = null;
+    this.inboundConversationCache.clear();
+    this.inboundConversationInFlight.clear();
     this.membersCache.clear();
     this.emojiCatalogCache = null;
     this.emojiCatalogInFlight = null;
@@ -427,6 +528,234 @@ export class ImUserBridgeEngine {
       this.statusCache = { value: result, expiresAt: nowMs + STATUS_ERROR_CACHE_TTL_MS };
       return result;
     }
+  }
+
+  private safeWarn(context: string, err?: unknown): void {
+    try {
+      const suffix = err === undefined ? '' : `: ${formatSafeError(err, this.registry)}`;
+      this.warn(this.registry.redactString(`${context}${suffix}`));
+    } catch {
+      // Logging must never interrupt cursor progress or message delivery.
+    }
+  }
+
+  private async getInboundSelf(client: OpenLarkClient): Promise<BridgeUserInfo | null> {
+    const nowMs = this.now();
+    if (this.inboundSelfCache && this.inboundSelfCache.expiresAt > nowMs) {
+      return this.inboundSelfCache.value;
+    }
+    if (this.lastKnownUser) {
+      this.inboundSelfCache = {
+        value: this.lastKnownUser,
+        expiresAt: nowMs + INBOUND_SELF_TTL_MS,
+      };
+      return this.lastKnownUser;
+    }
+    try {
+      const me = await this.mapUpstreamErrors(() => client.getMe({ timeoutMs: 3_000 }));
+      const user = me.authenticated ? me.user : null;
+      if (this.client === client) {
+        if (user) this.lastKnownUser = user;
+        this.inboundSelfCache = { value: user, expiresAt: nowMs + INBOUND_SELF_TTL_MS };
+      }
+      return user;
+    } catch (err) {
+      if (err instanceof BridgeProtocolError && err.status === 401) throw err;
+      this.safeWarn('Inbound self lookup degraded', err);
+      this.inboundSelfCache = { value: this.lastKnownUser, expiresAt: nowMs + 2_000 };
+      return this.lastKnownUser;
+    }
+  }
+
+  private async getInboundConversation(
+    client: OpenLarkClient,
+    nsKey: string,
+    feedId: string,
+  ): Promise<OpenLarkConversationInfo> {
+    const cacheKey = `${nsKey}:${feedId}`;
+    const cached = this.inboundConversationCache.get(cacheKey);
+    if (cached && cached.expiresAt > this.now()) return cached.value;
+    const inFlight = this.inboundConversationInFlight.get(cacheKey);
+    if (inFlight) return inFlight;
+    const request = (async () => {
+      const info = await client.getConversation(feedId, { timeoutMs: 3_000 });
+      if (this.inboundConversationCache.size >= MAX_INBOUND_CONVERSATION_CACHE) {
+        const oldest = this.inboundConversationCache.keys().next().value;
+        if (oldest) this.inboundConversationCache.delete(oldest);
+      }
+      this.inboundConversationCache.set(cacheKey, {
+        value: info,
+        expiresAt: this.now() + INBOUND_CONVERSATION_TTL_MS,
+      });
+      return info;
+    })();
+    this.inboundConversationInFlight.set(cacheKey, request);
+    try {
+      return await request;
+    } finally {
+      if (this.inboundConversationInFlight.get(cacheKey) === request) {
+        this.inboundConversationInFlight.delete(cacheKey);
+      }
+    }
+  }
+
+  private buildInboundEvent(
+    change: OpenLarkMessageChange,
+    self: ImUserBridgeSelf | undefined,
+    conversation: OpenLarkConversationInfo,
+  ): ImUserBridgeInboundEvent {
+    const message = change.message;
+    const p2p =
+      conversation.isP2p === true ||
+      isDirectChatType(conversation.chatType) ||
+      isDirectChatType(conversation.chatMode);
+    const mode = conversation.chatMode?.trim().toLowerCase();
+    const senderIdentity: ImUserBridgeSelf = {
+      ...(message.senderUserId ? { userId: message.senderUserId } : {}),
+      ...(message.senderOpenId ? { openId: message.senderOpenId } : {}),
+      ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
+      ...(message.senderName ? { name: message.senderName } : {}),
+    };
+    const mentions: ImUserBridgeInboundMention[] = message.mentions.map(mention => {
+      const identity: ImUserBridgeSelf = {
+        ...(mention.userId ? { userId: mention.userId } : {}),
+        ...(mention.openId ? { openId: mention.openId } : {}),
+        ...(mention.unionId ? { unionId: mention.unionId } : {}),
+        ...(mention.name ? { name: mention.name } : {}),
+      };
+      return {
+        ...(mention.key ? { key: mention.key } : {}),
+        ...identity,
+        isSelf: mention.isSelf === true || sameIdentity(identity, self),
+      };
+    });
+    return {
+      eventId: message.messageId || change.changeId || '',
+      platform: 'lark',
+      providerMessageId: message.messageId,
+      ...(message.openMessageId ? { openMessageId: message.openMessageId } : {}),
+      chatId: conversation.openChatId ?? conversation.feedId,
+      providerChatId: conversation.feedId,
+      ...(conversation.openChatId ? { openChatId: conversation.openChatId } : {}),
+      chatType: p2p ? 'p2p' : 'group',
+      chatMode: p2p ? 'direct' : mode === 'topic' || mode === 'thread' ? 'topic' : 'group',
+      ...(conversation.name ? { chatName: conversation.name } : {}),
+      // Unknown external scope is conservatively exposed as external, never internal.
+      isExternal: conversation.isExternal === false ? false : true,
+      ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
+      ...(message.parentMessageId ? { parentMessageId: message.parentMessageId } : {}),
+      ...(message.threadId ? { threadId: message.threadId } : {}),
+      sender: {
+        ...senderIdentity,
+        senderType: message.senderType ?? 'user',
+        isSelf: message.isMine === true || sameIdentity(senderIdentity, self),
+      },
+      mentions,
+      text: message.text ?? '',
+      hasAttachments: message.hasAttachments,
+      createdAtMs: message.createTimeMs ?? this.now(),
+    };
+  }
+
+  private async enrichInboundChange(
+    client: OpenLarkClient,
+    nsKey: string,
+    change: OpenLarkMessageChange,
+    self: ImUserBridgeSelf | undefined,
+  ): Promise<ImUserBridgeInboundEvent | null> {
+    let message = change.message;
+    if (!message.hasFullContent || (message.text?.includes('@') && message.mentions.length === 0)) {
+      try {
+        const detail = await client.getMessageForInbound(message.messageId, { timeoutMs: 2_000 });
+        if (detail) message = mergeInboundMessages(message, detail);
+      } catch (err) {
+        this.safeWarn(`Inbound message ${message.messageId} detail enrichment degraded`, err);
+      }
+    }
+    if (message.isSystem || message.isRemoved) return null;
+    const feedId = message.feedId ?? message.conversation?.feedId;
+    if (!feedId) {
+      this.safeWarn(`Inbound message ${message.messageId} skipped: missing provider chat ID`);
+      return null;
+    }
+    change = { ...change, message };
+    let conversation: OpenLarkConversationInfo = {
+      ...message.conversation,
+      feedId,
+    };
+    try {
+      conversation = {
+        ...conversation,
+        ...await this.getInboundConversation(client, nsKey, feedId),
+      };
+    } catch (err) {
+      this.safeWarn(`Inbound conversation ${feedId} metadata enrichment degraded`, err);
+    }
+    if (conversation.openChatId) {
+      try {
+        await this.idCache.setChatMapping(nsKey, conversation.openChatId, {
+          feedId,
+          ...(conversation.chatType ? { chatType: conversation.chatType } : {}),
+          ...(conversation.isP2p !== undefined ? { isP2p: conversation.isP2p } : {}),
+        });
+      } catch (err) {
+        this.safeWarn(`Inbound conversation ${feedId} mapping cache degraded`, err);
+      }
+    }
+    return this.buildInboundEvent(change, self, conversation);
+  }
+
+  /** Implements POST /botmux/im-user-bridge/inbound/poll using strictly read-only GETs. */
+  async pollInbound(req: ImUserBridgeInboundPollRequest): Promise<ImUserBridgeInboundPollResponse> {
+    if (req.platform !== 'lark') {
+      throw new BridgeProtocolError(400, 'unsupported_platform', 'platform must be "lark".');
+    }
+    if (req.cursor !== undefined && typeof req.cursor !== 'string') {
+      throw new BridgeProtocolError(400, 'invalid_cursor', 'cursor must be a string.');
+    }
+    const cursor = req.cursor?.trim() || undefined;
+    if (cursor && (cursor.length > 4_096 || /[\x00-\x1f\x7f]/.test(cursor))) {
+      throw new BridgeProtocolError(400, 'invalid_cursor', 'cursor is too long or contains control characters.');
+    }
+    if (req.since !== undefined && req.since !== 'now') {
+      throw new BridgeProtocolError(400, 'invalid_since', 'since must be "now" when supplied.');
+    }
+    if (req.waitSec !== undefined && (typeof req.waitSec !== 'number' || !Number.isFinite(req.waitSec))) {
+      throw new BridgeProtocolError(400, 'invalid_wait', 'waitSec must be a finite number.');
+    }
+    if (req.limit !== undefined && (typeof req.limit !== 'number' || !Number.isFinite(req.limit))) {
+      throw new BridgeProtocolError(400, 'invalid_limit', 'limit must be a finite number.');
+    }
+    const waitSec = clampInboundWaitSec(req.waitSec);
+    const limit = clampInboundLimit(req.limit);
+    const client = this.requireClient();
+    const nsKey = this.getNamespaceKey();
+    const selfUser = await this.getInboundSelf(client);
+    const polled = await this.mapUpstreamErrors(() =>
+      client.pollMessageChanges({ cursor, since: 'now', waitSec, limit }),
+    );
+    const mapped = await mapWithConcurrency(
+      polled.changes,
+      INBOUND_ENRICH_CONCURRENCY,
+      async change => {
+        try {
+          return await this.enrichInboundChange(client, nsKey, change, toSelfInfo(selfUser));
+        } catch (err) {
+          this.safeWarn(`Inbound message ${change.message.messageId} enrichment degraded`, err);
+          return null;
+        }
+      },
+    );
+    const self = toSelfInfo(selfUser);
+    const response: ImUserBridgeInboundPollResponse = {
+      ok: true,
+      cursor: polled.cursor,
+      more: polled.more,
+      ...(self ? { self } : {}),
+      events: mapped.filter((event): event is ImUserBridgeInboundEvent => event !== null),
+    };
+    // Responses are allowlisted above and then scrubbed as a final credential-leak barrier.
+    return this.registry.redactUnknown(response) as ImUserBridgeInboundPollResponse;
   }
 
   /**
@@ -582,7 +911,7 @@ export class ImUserBridgeEngine {
     anchor?: MessageAnchor;
   }): Promise<string | null> {
     const rawId = opts.messageId?.trim() || opts.anchor?.openMessageId?.trim() || '';
-    if (rawId && NUMERIC_ID_RE.test(rawId)) {
+    if (rawId && isOpenLarkProviderMessageId(rawId)) {
       return rawId;
     }
 
@@ -1224,6 +1553,7 @@ export class ImUserBridgeEngine {
         ok: true,
         platform: 'lark',
         messageId: sendResult.messageId,
+        providerMessageId: sendResult.messageId,
         ...(sendResult.openMessageId ? { openMessageId: sendResult.openMessageId } : {}),
         ...(senderName ? { senderName } : {}),
         sentAt: sendResult.sentAt,

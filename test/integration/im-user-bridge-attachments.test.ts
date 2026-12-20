@@ -87,14 +87,14 @@ describe('imUserBridge attachments, quote replies, and reaction safety', () => {
     mock.reactions.length = 0;
   });
 
-  it('advertises optional features without changing the v1 capability whitelist', async () => {
+  it('advertises optional features alongside the additive inbound capability', async () => {
     const status = await bridgeJsonCall({
       port: service.port,
       method: 'GET',
       path: '/botmux/im-user-bridge/status?fresh=1',
     });
     assert.equal(status.status, 200);
-    assert.deepEqual(status.json.capabilities, ['status', 'send', 'react']);
+    assert.deepEqual(status.json.capabilities, ['status', 'send', 'react', 'inbound']);
     assert.deepEqual(status.json.features, IM_USER_BRIDGE_FEATURES);
   });
 

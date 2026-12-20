@@ -18,11 +18,24 @@ export type MockOpenLarkMemberItem = Omit<OpenLarkMemberItem, 'name'> & {
   description?: string;
 };
 
+export interface MockOpenLarkUser {
+  id: string;
+  name: string;
+  userId?: string;
+  openId?: string;
+  unionId?: string;
+  email?: string;
+  avatarUrl?: string;
+}
+
 export interface MockConversationData {
   feedId: string;
   openChatId: string;
   chatType?: string;
+  chatMode?: string;
   isP2p?: boolean;
+  isExternal?: boolean;
+  name?: string;
   messages: OpenLarkMessageItem[];
   members: MockOpenLarkMemberItem[];
 }
@@ -31,12 +44,19 @@ export interface MockOpenLarkOptions {
   validToken?: string;
   expectedAccountIndex?: number;
   authMode?: 'ok' | 'expired' | 'unauthenticated';
-  user?: { id: string; name: string; avatarUrl?: string };
+  user?: MockOpenLarkUser;
   enableDirectOpenMessageRoute?: boolean;
   pageSizeOverride?: number;
   sendDelayMs?: number;
   paginationStyle?: 'legacy' | 'position';
   distinctOlderCursor?: boolean;
+}
+
+export interface MockMessageChangeBatch {
+  cursor: string;
+  changes: Array<Record<string, unknown>>;
+  more?: boolean;
+  delayMs?: number;
 }
 
 interface MockResponse {
@@ -113,7 +133,7 @@ export class MockOpenLarkServer {
   validToken: string;
   expectedAccountIndex?: number;
   authMode: 'ok' | 'expired' | 'unauthenticated';
-  user: { id: string; name: string; avatarUrl?: string };
+  user: MockOpenLarkUser;
   enableDirectOpenMessageRoute: boolean;
   pageSizeOverride?: number;
   sendDelayMs: number;
@@ -128,6 +148,9 @@ export class MockOpenLarkServer {
   readonly inChatSearchResults = new Map<string, OpenLarkMessageItem[]>();
   readonly storedSearchResults = new Map<string, OpenLarkMessageItem[]>();
   readonly responseOverrides = new Map<string, MockResponse>();
+  readonly changeBatches: MockMessageChangeBatch[] = [];
+  coldChangeCursor = 'cursor-cold';
+  changesDelayMs = 0;
   emojiItems: Array<Record<string, unknown>> = [
     { key: 'OK', label: 'OK', imageUrl: '/agent/v1/media/emoji_ok_v2.png', skinKeys: [] },
     { key: 'THUMBSUP', label: 'Thumbs up', imageUrl: '/agent/v1/media/emoji_thumbsup_v2.png', skinKeys: [] },
@@ -371,6 +394,21 @@ export class MockOpenLarkServer {
         ) {
           return fail('IMAGE_NOT_IN_TEXT', 'every image needs a UUID id and matching object-placeholder');
         }
+      }
+    }
+
+    if (method === 'GET' && pathname === '/agent/v1/changes') {
+      const waitSec = Number(query.waitSec);
+      const limit = Number(query.limit);
+      if (
+        !hasOnlyKeys(query, ['kinds', 'cursor', 'since', 'waitSec', 'limit']) ||
+        query.kinds !== 'message' ||
+        (!query.cursor && query.since !== 'now') ||
+        (query.cursor !== undefined && query.since !== undefined) ||
+        !Number.isInteger(waitSec) || waitSec < 0 || waitSec > 25 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 50
+      ) {
+        return fail('INVALID_CHANGES_QUERY', 'message changes require cursor/since, bounded waitSec and limit');
       }
     }
 
@@ -630,6 +668,22 @@ export class MockOpenLarkServer {
       return;
     }
 
+    if (method === 'GET' && url.pathname === '/agent/v1/changes') {
+      const delayMs = this.changeBatches[0]?.delayMs ?? this.changesDelayMs;
+      if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (!query.cursor) {
+        this.sendJson(res, 200, { items: [], nextCursor: this.coldChangeCursor, hasMore: false });
+        return;
+      }
+      const batch = this.changeBatches.shift();
+      this.sendJson(res, 200, {
+        items: batch?.changes ?? [],
+        nextCursor: batch?.cursor ?? query.cursor,
+        hasMore: batch?.more ?? false,
+      });
+      return;
+    }
+
     if (method === 'GET' && url.pathname === '/agent/v1/resources/emojis') {
       this.sendJson(res, 200, { items: this.emojiItems, groups: this.emojiGroups });
       return;
@@ -676,6 +730,26 @@ export class MockOpenLarkServer {
         openChatId: conv.openChatId,
         chatType: conv.chatType ?? 'group',
         isP2p: conv.isP2p ?? false,
+      });
+      return;
+    }
+
+    const conversationMatch = /^\/agent\/v1\/conversations\/([^/]+)$/.exec(url.pathname);
+    if (method === 'GET' && conversationMatch) {
+      const feedId = decodeURIComponent(conversationMatch[1]!);
+      const conv = this.conversationsByFeedId.get(feedId);
+      if (!conv) {
+        this.sendJson(res, 404, { code: 'chat_not_found', message: 'Conversation not found' });
+        return;
+      }
+      this.sendJson(res, 200, {
+        feedId: conv.feedId,
+        openChatId: conv.openChatId,
+        chatType: conv.chatType ?? 'group',
+        chatMode: conv.chatMode ?? (conv.isP2p ? 'direct' : 'group'),
+        isP2p: conv.isP2p ?? false,
+        isExternal: conv.isExternal ?? false,
+        name: conv.name ?? conv.openChatId,
       });
       return;
     }

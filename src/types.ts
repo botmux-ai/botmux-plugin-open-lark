@@ -5,7 +5,7 @@ export const DEFAULT_SERVICE_PORT = 18950;
 
 export const IM_USER_BRIDGE_SCHEMA_VERSION = 1;
 export const IM_USER_BRIDGE_PLATFORMS = ['lark'] as const;
-export const IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as const;
+export const IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react', 'inbound'] as const;
 export const IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
@@ -20,6 +20,7 @@ export const IM_USER_BRIDGE_FEATURES = {
   file: true,
   quote: true,
   react: true,
+  inboundPoll: true,
   mentions: true,
   emojis: true,
   richText: true,
@@ -30,11 +31,12 @@ export const IM_USER_BRIDGE_FEATURES = {
   maxAttachments: IM_USER_BRIDGE_MAX_ATTACHMENTS,
   endpoints: IM_USER_BRIDGE_EXTENSION_ENDPOINTS,
 } as const;
-// The v1 discovery manifest deliberately exposes only these original endpoints.
+// The discovery manifest exposes the original v1 endpoints plus inbound polling.
 export const IM_USER_BRIDGE_ENDPOINTS = {
   status: '/botmux/im-user-bridge/status',
   send: '/botmux/im-user-bridge/send',
   react: '/botmux/im-user-bridge/react',
+  inboundPoll: '/botmux/im-user-bridge/inbound/poll',
 } as const;
 
 export const IM_USER_BRIDGE_TOKEN_ENV = 'BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN';
@@ -94,6 +96,10 @@ export type BridgeUnreadyReason = 'not_configured' | 'unreachable' | 'auth_expir
 export interface BridgeUserInfo {
   id: string;
   name: string;
+  userId?: string;
+  openId?: string;
+  unionId?: string;
+  email?: string;
   avatarUrl?: string;
 }
 
@@ -111,6 +117,7 @@ export interface ImUserBridgeStatusResponse {
     file: true;
     quote: true;
     react: true;
+    inboundPoll: true;
     mentions: true;
     emojis: true;
     richText: true;
@@ -196,12 +203,71 @@ export interface ImUserBridgeSendRequest {
 export interface ImUserBridgeSendResponse {
   ok: true;
   platform: 'lark';
+  /** Legacy alias retained for imUserBridge v1 callers. */
   messageId: string;
+  /** Open Lark's numeric provider message ID, used by Core for echo suppression. */
+  providerMessageId: string;
   openMessageId?: string;
   senderName?: string;
   sentAt: number;
   extraMessageIds?: string[];
   deduplicated?: boolean;
+}
+
+export interface ImUserBridgeSelf {
+  userId?: string;
+  openId?: string;
+  unionId?: string;
+  name?: string;
+  email?: string;
+}
+
+export interface ImUserBridgeInboundPollRequest {
+  platform: 'lark';
+  cursor?: string;
+  since?: 'now';
+  waitSec?: number;
+  limit?: number;
+}
+
+export interface ImUserBridgeInboundSender extends ImUserBridgeSelf {
+  senderType: 'user' | 'bot' | 'system';
+  isSelf: boolean;
+}
+
+export interface ImUserBridgeInboundMention extends ImUserBridgeSelf {
+  key?: string;
+  isSelf?: boolean;
+}
+
+export interface ImUserBridgeInboundEvent {
+  eventId: string;
+  platform: 'lark';
+  providerMessageId: string;
+  openMessageId?: string;
+  chatId: string;
+  providerChatId: string;
+  openChatId?: string;
+  chatType: 'group' | 'p2p';
+  chatMode: 'group' | 'topic' | 'direct';
+  chatName?: string;
+  isExternal: boolean;
+  rootMessageId?: string;
+  parentMessageId?: string;
+  threadId?: string;
+  sender: ImUserBridgeInboundSender;
+  mentions: ImUserBridgeInboundMention[];
+  text: string;
+  hasAttachments: boolean;
+  createdAtMs: number;
+}
+
+export interface ImUserBridgeInboundPollResponse {
+  ok: true;
+  cursor: string;
+  more: boolean;
+  self?: ImUserBridgeSelf;
+  events: ImUserBridgeInboundEvent[];
 }
 
 export interface ImUserBridgeReactRequest {
@@ -311,9 +377,49 @@ export interface OpenLarkConversationInfo {
   feedId: string;
   openChatId?: string;
   chatType?: string;
+  chatMode?: string;
   isP2p?: boolean;
+  isExternal?: boolean;
   memberCount?: number;
   name?: string;
+}
+
+export interface OpenLarkInboundMention {
+  key?: string;
+  userId?: string;
+  openId?: string;
+  unionId?: string;
+  name?: string;
+  isSelf?: boolean;
+}
+
+export interface OpenLarkInboundMessage {
+  messageId: string;
+  feedId?: string;
+  openMessageId?: string;
+  createTimeMs?: number;
+  senderUserId?: string;
+  senderOpenId?: string;
+  senderUnionId?: string;
+  senderName?: string;
+  senderType?: 'user' | 'bot' | 'system';
+  isMine?: boolean;
+  isSystem: boolean;
+  isRemoved: boolean;
+  text?: string;
+  mentions: OpenLarkInboundMention[];
+  hasAttachments: boolean;
+  /** True when the upstream item includes message parts rather than only a preview. */
+  hasFullContent: boolean;
+  rootMessageId?: string;
+  parentMessageId?: string;
+  threadId?: string;
+  conversation?: Partial<OpenLarkConversationInfo>;
+}
+
+export interface OpenLarkMessageChange {
+  changeId?: string;
+  message: OpenLarkInboundMessage;
 }
 
 export interface PrerequisiteCheckResult {
