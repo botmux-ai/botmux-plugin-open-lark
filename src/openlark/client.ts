@@ -523,6 +523,7 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
   // A changes envelope's numeric id is authoritative; item.id is often "msg:<id>".
   const messageId = pickNumericId(unwrapped.messageId, unwrapped.message_id, unwrapped.id) ??
     pickNumericId(nested?.messageId, nested?.message_id) ??
+    pickNumericId(nested?.id) ??
     compactMessageId;
   if (!messageId) return null;
   const signals = asRecord(rec.signals) ?? {};

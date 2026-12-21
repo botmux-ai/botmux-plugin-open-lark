@@ -344,7 +344,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal(ctx.mock.requests.some(request => request.pathname === '/agent/v1/me'), false);
   });
 
-  it('hydrates mentions when a change has text-only parts containing an @ prefix', async () => {
+  it('hydrates mentions from numeric nested MessageView item.id when text-only parts contain an @ prefix', async () => {
     const ctx = await setup();
     cleanups.push(ctx.close);
     await bridgeCall({
@@ -357,7 +357,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     ctx.mock.setResponse('GET', `/agent/v1/messages/${messageId}`, {
       attachments: [],
       item: {
-        messageId,
+        id: messageId,
         feedId: GROUP_FEED,
         parts: [
           { type: 'mention', text: '@self', userId: SELF_ID, openId: 'ou_self_inbound', name: 'Self User' },
@@ -378,6 +378,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal(response.status, 200, response.rawText);
     const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
     assert.equal(events.length, 1);
+    assert.equal(events[0]?.providerMessageId, messageId);
     assert.equal(events[0]?.text, '@self /botmux hydrated');
     assert.equal(events[0]?.mentions[0]?.isSelf, true);
     assert.equal(events[0]?.mentions[0]?.userId, SELF_ID);
@@ -417,7 +418,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     });
     ctx.mock.setResponse('GET', '/agent/v1/messages/42002', {
       item: {
-        id: 'msg:42002',
+        id: '42002',
         author: { id: OTHER_ID, name: 'Alice', userType: 'user' },
         time: 1764501000223,
         text: 'thin envelope detail',
@@ -464,7 +465,11 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal(messages[0]?.text, '@self /botmux real fixture');
     assert.equal(messages[0]?.mentions[0]?.userId, SELF_ID);
     assert.equal(messages[0]?.mentions[0]?.isSelf, true);
-    assert.equal(messages[1]?.providerMessageId, '42002');
+    assert.equal(
+      messages[1]?.providerMessageId,
+      '42002',
+      'Default items=0 must emit an event hydrated from numeric nested MessageView item.id',
+    );
     assert.equal(messages[1]?.text, 'thin envelope detail');
     assert.equal((response.json.self as Record<string, unknown>).id, SELF_ID);
     const request = ctx.mock.requests.filter(item => item.pathname === '/agent/v1/changes').at(-1);

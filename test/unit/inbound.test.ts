@@ -83,13 +83,22 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
 
     const detail = parseOpenLarkInboundMessage({
       item: {
-        id: 'msg:42001',
+        id: '42001',
         parts: [{ type: 'at', refId: 'ou_self', isAtMe: true, text: '@self' }],
       },
     });
     assert.equal(detail?.messageId, '42001');
     assert.equal(detail?.mentions[0]?.openId, 'ou_self');
     assert.equal(detail?.mentions[0]?.isSelf, true);
+
+    const prefixedDetail = parseOpenLarkInboundMessage({ item: { id: 'msg:42001' } });
+    assert.equal(prefixedDetail?.messageId, '42001');
+    const nonNumericDetail = parseOpenLarkInboundMessage({
+      id: 42004,
+      item: { id: 'om_detail_alias', text: 'outer id remains authoritative' },
+    });
+    assert.equal(nonNumericDetail?.messageId, '42004');
+    assert.equal(nonNumericDetail?.text, 'outer id remains authoritative');
 
     const recalled = parseOpenLarkInboundMessage({ id: 42002, op: 'recall', feedId: '42000' });
     const gone = parseOpenLarkInboundMessage({ id: 42003, op: 'delete', feedId: '42000', gone: true });
