@@ -375,12 +375,14 @@ function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
   const source = nestedMention ? { ...rec, ...nestedMention } : rec;
   const idObject = asRecord(source.id) ?? asRecord(source.user) ?? asRecord(source.userInfo);
   const plainId = pickString(source.id);
+  const refId = pickString(source.refId, source.ref_id);
   const userId = pickString(
     source.userId,
     source.user_id,
     idObject?.userId,
     idObject?.user_id,
     plainId && !plainId.startsWith('ou_') && !plainId.startsWith('on_') ? plainId : undefined,
+    refId && !refId.startsWith('ou_') && !refId.startsWith('on_') ? refId : undefined,
   );
   const openId = pickString(
     source.openId,
@@ -388,6 +390,7 @@ function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
     idObject?.openId,
     idObject?.open_id,
     plainId?.startsWith('ou_') ? plainId : undefined,
+    refId?.startsWith('ou_') ? refId : undefined,
   );
   const unionId = pickString(
     source.unionId,
@@ -395,6 +398,7 @@ function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
     idObject?.unionId,
     idObject?.union_id,
     plainId?.startsWith('on_') ? plainId : undefined,
+    refId?.startsWith('on_') ? refId : undefined,
   );
   const text = pickString(source.text);
   const name = pickString(
@@ -407,8 +411,15 @@ function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
     text?.startsWith('@') ? text.slice(1) : undefined,
   );
   const key = pickString(source.key, source.mentionKey, source.mention_key);
-  if (!userId && !openId && !unionId && !name && !key) return null;
-  const isSelf = pickBoolean(source.isSelf, source.is_self, source.isMine, source.is_mine) === true;
+  const isSelf = pickBoolean(
+    source.isSelf,
+    source.is_self,
+    source.isMine,
+    source.is_mine,
+    source.isAtMe,
+    source.is_at_me,
+  ) === true;
+  if (!userId && !openId && !unionId && !name && !key && !isSelf) return null;
   return {
     ...(key ? { key } : {}),
     ...(userId ? { userId } : {}),
@@ -424,7 +435,7 @@ function parseConversationInfo(
   fallbackFeedId?: string,
 ): OpenLarkConversationInfo | null {
   const unwrapped = unwrapData(value);
-  const nested = asRecord(unwrapped.conversation) ?? asRecord(unwrapped.chat);
+  const nested = asRecord(unwrapped.conversation) ?? asRecord(unwrapped.chat) ?? asRecord(unwrapped.where);
   const rec = nested ? { ...unwrapped, ...nested } : unwrapped;
   const feedId = pickNumericId(
     rec.feedId,
@@ -436,8 +447,8 @@ function parseConversationInfo(
     rec.id,
   ) ?? fallbackFeedId;
   if (!feedId) return null;
-  const chatType = pickString(rec.chatType, rec.chat_type, rec.type)?.toLowerCase();
-  const chatMode = pickString(rec.chatMode, rec.chat_mode)?.toLowerCase();
+  const chatType = pickString(rec.chatType, rec.chat_type, rec.type, nested ? rec.kind : undefined)?.toLowerCase();
+  const chatMode = pickString(rec.chatMode, rec.chat_mode, rec.mode)?.toLowerCase();
   const openChatId = pickString(
     rec.openChatId,
     rec.open_chat_id,
@@ -486,7 +497,10 @@ function extractInboundText(rec: Record<string, unknown>): string | undefined {
         continue;
       }
       const type = pickString(part.type, part.kind, part.partType, part.part_type)?.toLowerCase();
-      if (type === 'mention' || type === 'at' || part.mention) {
+      if (
+      type === 'mention' || type === 'at' || part.mention ||
+      ((part.refId || part.ref_id) && (part.isAtMe !== undefined || part.is_at_me !== undefined))
+    ) {
         const mention = parseInboundMention(part);
         if (mention?.name) chunks.push(`@${mention.name}`);
       }
@@ -502,10 +516,22 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
   const unwrapped = unwrapData(value);
   const nested = asRecord(unwrapped.message) ?? asRecord(unwrapped.item);
   const rec = nested ? { ...unwrapped, ...nested } : unwrapped;
-  const messageId = pickNumericId(rec.messageId, rec.message_id, rec.id);
+  const nestedRawId = pickString(nested?.id);
+  const compactMessageId = nestedRawId && /^msg:\d+$/.test(nestedRawId)
+    ? nestedRawId.slice(4)
+    : undefined;
+  // A changes envelope's numeric id is authoritative; item.id is often "msg:<id>".
+  const messageId = pickNumericId(unwrapped.messageId, unwrapped.message_id, unwrapped.id) ??
+    pickNumericId(nested?.messageId, nested?.message_id) ??
+    compactMessageId;
   if (!messageId) return null;
+  const signals = asRecord(rec.signals) ?? {};
   const conversation = parseConversationInfo(rec);
   const feedId = pickNumericId(
+    unwrapped.feedId,
+    unwrapped.feed_id,
+    unwrapped.conversationId,
+    unwrapped.conversation_id,
     rec.feedId,
     rec.feed_id,
     rec.conversationId,
@@ -544,10 +570,13 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     sender.name,
     sender.displayName,
     sender.display_name,
+    typeof rec.author === 'string' ? rec.author : undefined,
   );
   const senderType = normalizeInboundSenderType(
     rec.senderType,
     rec.sender_type,
+    signals.senderType,
+    signals.sender_type,
     sender.senderType,
     sender.sender_type,
     sender.userType,
@@ -560,8 +589,13 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     rec.message_type_name,
     rec.messageType,
     rec.message_type,
+    signals.messageTypeName,
+    signals.message_type_name,
+    signals.messageType,
+    signals.message_type,
   );
   const stateText = [
+    rec.op,
     rec.action,
     rec.status,
     rec.changeType,
@@ -573,6 +607,8 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     pickBoolean(
       rec.isRemoved,
       rec.is_removed,
+      rec.gone,
+      signals.gone,
       rec.deleted,
       rec.isDeleted,
       rec.is_deleted,
@@ -587,7 +623,7 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
       rec.is_withdrawn,
     ) === true || /delete|recall|revoke|withdraw/.test(stateText);
   const isSystem =
-    pickBoolean(rec.isSystem, rec.is_system) === true ||
+    pickBoolean(rec.isSystem, rec.is_system, signals.isSystem, signals.is_system) === true ||
     messageTypeName?.trim().toUpperCase() === 'SYSTEM' ||
     senderType === 'system';
 
@@ -608,18 +644,21 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     mentionKeys.add(key);
     mentions.push(mention);
   };
-  const rawMentions = Array.isArray(rec.mentions)
-    ? rec.mentions
-    : Array.isArray(rec.mentionList)
-      ? rec.mentionList
-      : [];
+  const rawMentions = [
+    ...(Array.isArray(rec.mentions) ? rec.mentions : []),
+    ...(Array.isArray(rec.mentionList) ? rec.mentionList : []),
+    ...(Array.isArray(signals.mentions) ? signals.mentions : []),
+  ];
   for (const mention of rawMentions) addMention(parseInboundMention(mention));
   const parts = Array.isArray(rec.parts) ? rec.parts : [];
   for (const value of parts) {
     const part = asRecord(value);
     if (!part) continue;
     const type = pickString(part.type, part.kind, part.partType, part.part_type)?.toLowerCase();
-    if (type === 'mention' || type === 'at' || part.mention) {
+    if (
+      type === 'mention' || type === 'at' || part.mention ||
+      ((part.refId || part.ref_id) && (part.isAtMe !== undefined || part.is_at_me !== undefined))
+    ) {
       addMention(parseInboundMention(part));
     }
   }
@@ -633,14 +672,19 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     );
   });
   const hasAttachments =
-    pickBoolean(rec.hasAttachments, rec.has_attachments) === true ||
+    pickBoolean(rec.hasAttachments, rec.has_attachments, signals.hasAttachments, signals.has_attachments) === true ||
     (Array.isArray(rec.attachments) && rec.attachments.length > 0) ||
     attachmentPart ||
     ['IMAGE', 'FILE', 'AUDIO', 'VIDEO', 'MEDIA'].includes(messageTypeName?.trim().toUpperCase() ?? '');
-  const openMessageId = pickString(rec.openMessageId, rec.open_message_id);
+  const openMessageId = pickString(
+    rec.openMessageId,
+    rec.open_message_id,
+    signals.openMessageId,
+    signals.open_message_id,
+  );
   const createTimeMs = normalizeTimestampMs(
     rec.createTimeMs ?? rec.create_time_ms ?? rec.createTime ?? rec.create_time ??
-      rec.timestampMs ?? rec.timestamp ?? rec.createdAt ?? rec.created_at,
+      rec.timestampMs ?? rec.timestamp ?? rec.createdAt ?? rec.created_at ?? rec.time ?? rec.at,
   );
   const rootMessageId = pickString(
     rec.rootMessageId,
@@ -649,9 +693,27 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     rec.root_id,
     rec.threadRootId,
     rec.thread_root_id,
+    signals.rootMessageId,
+    signals.root_message_id,
   );
-  const parentMessageId = pickString(rec.parentMessageId, rec.parent_message_id, rec.parentId, rec.parent_id);
-  const threadId = pickString(rec.threadId, rec.thread_id);
+  const parentMessageId = pickString(
+    rec.parentMessageId,
+    rec.parent_message_id,
+    rec.parentId,
+    rec.parent_id,
+    signals.parentMessageId,
+    signals.parent_message_id,
+  );
+  const threadId = pickString(rec.threadId, rec.thread_id, signals.threadId, signals.thread_id);
+  const isMine = pickBoolean(
+    rec.isMine,
+    rec.is_mine,
+    sender.isMine,
+    sender.is_mine,
+    signals.isMine,
+    signals.is_mine,
+  );
+  const text = extractInboundText(rec);
   return {
     messageId,
     ...(feedId ? { feedId } : {}),
@@ -662,12 +724,10 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     ...(senderUnionId ? { senderUnionId } : {}),
     ...(senderName ? { senderName } : {}),
     ...(senderType ? { senderType } : {}),
-    ...(pickBoolean(rec.isMine, rec.is_mine, sender.isMine, sender.is_mine) !== undefined
-      ? { isMine: pickBoolean(rec.isMine, rec.is_mine, sender.isMine, sender.is_mine) }
-      : {}),
+    ...(isMine !== undefined ? { isMine } : {}),
     isSystem,
     isRemoved,
-    ...(extractInboundText(rec) !== undefined ? { text: extractInboundText(rec) } : {}),
+    ...(text !== undefined ? { text } : {}),
     mentions,
     hasAttachments,
     hasFullContent: Array.isArray(rec.parts),
@@ -778,6 +838,12 @@ export interface PollMessageChangesResult {
   changes: OpenLarkMessageChange[];
   cursor: string;
   more: boolean;
+  telemetry: {
+    received: number;
+    parseNull: number;
+    filteredSystem: number;
+    filteredRemoved: number;
+  };
 }
 
 export const INBOUND_DEFAULT_WAIT_SEC = 20;
@@ -1247,25 +1313,26 @@ export class OpenLarkClient {
 
   /**
    * Long-poll message changes without acknowledging, reading, pinning, or mutating anything.
-   * The only upstream operation performed here is GET /agent/v1/changes?kinds=message.
+   * Open Lark's real schema uses since/wait/limit/items; items=0 requests thin envelopes.
    */
   async pollMessageChanges(opts: {
-    cursor?: string;
-    since?: 'now';
+    since?: string;
     waitSec?: number;
     limit?: number;
+    items?: 0 | 1;
   }): Promise<PollMessageChangesResult> {
     const waitSec = clampInboundWaitSec(opts.waitSec);
     const limit = clampInboundLimit(opts.limit);
-    const cursor = opts.cursor?.trim() || undefined;
+    const since = opts.since?.trim() || 'now';
     const { json } = await this.requestJson({
       method: 'GET',
       path: '/agent/v1/changes',
       query: {
         kinds: 'message',
-        ...(cursor ? { cursor } : { since: opts.since ?? 'now' }),
-        waitSec,
+        since,
+        wait: waitSec,
         limit,
+        items: opts.items ?? 0,
       },
       timeoutMs: inboundPollTimeoutMs(waitSec),
     });
@@ -1281,13 +1348,23 @@ export class OpenLarkClient {
             : Array.isArray(unwrapped.data)
               ? unwrapped.data
               : [];
+    let lastSeq: string | undefined;
+    for (const value of rawList) {
+      const rec = asRecord(value);
+      lastSeq = rec ? pickString(rec.seq) ?? lastSeq : lastSeq;
+    }
     const nextCursor = pickString(
       unwrapped.nextCursor,
       unwrapped.next_cursor,
       unwrapped.cursor,
+      unwrapped.next,
+      unwrapped.nextSeq,
+      unwrapped.next_seq,
+      unwrapped.seq,
       unwrapped.watermark,
       unwrapped.watermarkCursor,
       unwrapped.watermark_cursor,
+      lastSeq,
     );
     if (!nextCursor) {
       throw new OpenLarkHttpError(
@@ -1297,17 +1374,33 @@ export class OpenLarkClient {
       );
     }
     const changes: OpenLarkMessageChange[] = [];
+    const telemetry = { received: rawList.length, parseNull: 0, filteredSystem: 0, filteredRemoved: 0 };
     for (const value of rawList) {
       const rec = asRecord(value);
-      if (!rec) continue;
+      if (!rec) {
+        telemetry.parseNull++;
+        continue;
+      }
       const message = parseOpenLarkInboundMessage(rec);
-      if (!message || message.isSystem || message.isRemoved) continue;
+      if (!message) {
+        telemetry.parseNull++;
+        continue;
+      }
+      if (message.isSystem) {
+        telemetry.filteredSystem++;
+        continue;
+      }
+      if (message.isRemoved) {
+        telemetry.filteredRemoved++;
+        continue;
+      }
       const nested = asRecord(rec.message) ?? asRecord(rec.item);
       const changeId = pickString(
         rec.changeId,
         rec.change_id,
         rec.eventId,
         rec.event_id,
+        rec.seq,
         nested ? rec.id : undefined,
       );
       changes.push({ ...(changeId ? { changeId } : {}), message });
@@ -1323,6 +1416,7 @@ export class OpenLarkClient {
       changes,
       cursor: nextCursor,
       more: unwrapped.more === true || unwrapped.hasMore === true || unwrapped.has_more === true,
+      telemetry,
     };
   }
 

@@ -214,7 +214,7 @@ export interface ImUserBridgeSendResponse {
   deduplicated?: boolean;
 }
 
-export interface ImUserBridgeSelf {
+export interface ImUserBridgeIdentity {
   userId?: string;
   openId?: string;
   unionId?: string;
@@ -222,20 +222,27 @@ export interface ImUserBridgeSelf {
   email?: string;
 }
 
+export interface ImUserBridgeSelf extends ImUserBridgeIdentity {
+  id: string;
+}
+
 export interface ImUserBridgeInboundPollRequest {
   platform: 'lark';
+  sessionId?: string;
+  /** Core PR #5798 watermark: "now" or a previously returned opaque cursor. */
+  since?: string;
+  /** Backward-compatible alias for early inbound clients. */
   cursor?: string;
-  since?: 'now';
   waitSec?: number;
   limit?: number;
 }
 
-export interface ImUserBridgeInboundSender extends ImUserBridgeSelf {
+export interface ImUserBridgeInboundSender extends ImUserBridgeIdentity {
   senderType: 'user' | 'bot' | 'system';
   isSelf: boolean;
 }
 
-export interface ImUserBridgeInboundMention extends ImUserBridgeSelf {
+export interface ImUserBridgeInboundMention extends ImUserBridgeIdentity {
   key?: string;
   isSelf?: boolean;
 }
@@ -266,7 +273,10 @@ export interface ImUserBridgeInboundPollResponse {
   ok: true;
   cursor: string;
   more: boolean;
-  self?: ImUserBridgeSelf;
+  self: ImUserBridgeSelf;
+  /** Canonical Core PR #5798 field. */
+  messages: ImUserBridgeInboundEvent[];
+  /** Transitional alias retained for early inbound clients. */
   events: ImUserBridgeInboundEvent[];
 }
 

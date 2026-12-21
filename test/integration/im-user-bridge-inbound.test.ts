@@ -49,10 +49,11 @@ interface TestContext {
   mock: MockOpenLarkServer;
   service: RunningOpenLarkService;
   tmp: string;
+  warnings: string[];
   close(): Promise<void>;
 }
 
-async function setup(): Promise<TestContext> {
+async function setup(opts: { inboundEnrichBudgetMs?: number } = {}): Promise<TestContext> {
   const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-ol-inbound-it-'));
   const mock = new MockOpenLarkServer({
     validToken: AGENT_TOKEN,
@@ -61,7 +62,7 @@ async function setup(): Promise<TestContext> {
       userId: SELF_ID,
       openId: 'ou_self_inbound',
       unionId: 'on_self_inbound',
-      name: '申晗',
+      name: 'Self User',
       email: 'self@example.invalid',
     },
   });
@@ -75,7 +76,7 @@ async function setup(): Promise<TestContext> {
     name: '无 Bot 测试群',
     messages: [
       { messageId: ROOT_MESSAGE, createTimeMs: 1764500999000, text: 'Numeric thread root' },
-      { messageId: GROUP_MESSAGE, createTimeMs: 1764501000000, text: '@申晗 /botmux hi' },
+      { messageId: GROUP_MESSAGE, createTimeMs: 1764501000000, text: '@self /botmux hi' },
     ],
     members: [],
   });
@@ -94,15 +95,19 @@ async function setup(): Promise<TestContext> {
   const config = createDefaultConfig();
   config.openLark.baseUrl = baseUrl;
   await savePluginSettings(tmp, config, AGENT_TOKEN);
+  const warnings: string[] = [];
   const service = await startOpenLarkService({
     pluginHome: tmp,
     port: 0,
     imUserBridgeToken: BRIDGE_TOKEN,
+    inboundEnrichBudgetMs: opts.inboundEnrichBudgetMs,
+    warn: message => warnings.push(message),
   });
   return {
     mock,
     service,
     tmp,
+    warnings,
     async close() {
       await service.close();
       await mock.close();
@@ -145,7 +150,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal((status.json.features as Record<string, unknown>).inboundPoll, true);
     assert.deepEqual(status.json.user, {
       id: SELF_ID,
-      name: '申晗',
+      name: 'Self User',
       userId: SELF_ID,
       openId: 'ou_self_inbound',
       unionId: 'on_self_inbound',
@@ -179,18 +184,20 @@ describe('imUserBridge generic read-only inbound polling', () => {
       port: ctx.service.port,
       method: 'POST',
       path: INBOUND_PATH,
-      body: { platform: 'lark', since: 'now', waitSec: 99, limit: 0 },
+      body: { platform: 'lark', sessionId: 'session-cold', since: 'now', waitSec: 99, limit: 0 },
     });
     assert.equal(cold.status, 200, cold.rawText);
     assert.equal(cold.json.ok, true);
     assert.equal(cold.json.cursor, 'cursor-cold');
     assert.equal(cold.json.more, false);
     assert.deepEqual(cold.json.events, []);
+    assert.deepEqual(cold.json.messages, []);
     assert.deepEqual(cold.json.self, {
+      id: SELF_ID,
       userId: SELF_ID,
       openId: 'ou_self_inbound',
       unionId: 'on_self_inbound',
-      name: '申晗',
+      name: 'Self User',
       email: 'self@example.invalid',
     });
     assert.equal(ctx.mock.changeBatches.length, 1, 'Cold start must not consume/replay queued history');
@@ -199,8 +206,9 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.deepEqual(changesRequest?.query, {
       kinds: 'message',
       since: 'now',
-      waitSec: '25',
+      wait: '25',
       limit: '1',
+      items: '0',
     });
     assert.ok(!cold.rawText.includes(AGENT_TOKEN));
     assert.ok(!cold.rawText.includes(BRIDGE_TOKEN));
@@ -234,11 +242,11 @@ describe('imUserBridge generic read-only inbound polling', () => {
               {
                 key: '@_user_1',
                 id: { user_id: SELF_ID, open_id: 'ou_self_inbound', union_id: 'on_self_inbound' },
-                name: '申晗',
+                name: 'Self User',
               },
             ],
             parts: [
-              { type: 'mention', text: '@申晗', userId: SELF_ID, name: '申晗' },
+              { type: 'mention', text: '@self', userId: SELF_ID, name: 'Self User' },
               { type: 'text', text: ' /botmux hi\u0000' },
               { type: 'file', fileKey: 'file-key-not-exposed' },
             ],
@@ -247,7 +255,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
         textChange('7620761272321400201', P2P_FEED, '真人私聊消息'),
         textChange('7620761272321400102', GROUP_FEED, '我自己发出的消息', {
           isMine: true,
-          sender: { userId: SELF_ID, openId: 'ou_self_inbound', name: '申晗', userType: 'user' },
+          sender: { userId: SELF_ID, openId: 'ou_self_inbound', name: 'Self User', userType: 'user' },
         }),
         textChange('7620761272321400103', GROUP_FEED, 'system must not replay', {
           isSystem: true,
@@ -259,18 +267,21 @@ describe('imUserBridge generic read-only inbound polling', () => {
           changeType: 'message_delete',
           message: { messageId: '7620761272321400105', feedId: GROUP_FEED },
         },
+        { seq: 901, at: 1764501000200, kind: 'message', op: 'recall', id: 9106, feedId: GROUP_FEED },
+        { seq: 902, at: 1764501000201, kind: 'message', op: 'delete', id: 9107, feedId: GROUP_FEED, gone: true },
       ],
     });
     const response = await bridgeCall({
       port: ctx.service.port,
       method: 'POST',
       path: INBOUND_PATH,
-      body: { platform: 'lark', cursor: 'cursor-cold', waitSec: 0, limit: 30 },
+      body: { platform: 'lark', sessionId: 'session-resume', since: 'cursor-cold', waitSec: 0, limit: 30 },
     });
     assert.equal(response.status, 200, response.rawText);
     assert.equal(response.json.cursor, 'cursor-1');
     assert.equal(response.json.more, true);
-    const events = response.json.events as unknown as ImUserBridgeInboundEvent[];
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    assert.deepEqual(response.json.events, response.json.messages);
     assert.equal(events.length, 3, response.rawText);
     const [group, p2p, own] = events;
     assert.ok(group && p2p && own);
@@ -289,7 +300,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal(group.threadId, 'thread-inbound-1');
     assert.equal(group.sender.senderType, 'user');
     assert.equal(group.sender.isSelf, false);
-    assert.equal(group.text, '@申晗 /botmux hi');
+    assert.equal(group.text, '@self /botmux hi');
     assert.equal(group.hasAttachments, true);
     assert.equal(group.createdAtMs, 1764501000123);
     assert.deepEqual(group.mentions, [
@@ -298,7 +309,7 @@ describe('imUserBridge generic read-only inbound polling', () => {
         userId: SELF_ID,
         openId: 'ou_self_inbound',
         unionId: 'on_self_inbound',
-        name: '申晗',
+        name: 'Self User',
         isSelf: true,
       },
     ]);
@@ -349,14 +360,14 @@ describe('imUserBridge generic read-only inbound polling', () => {
         messageId,
         feedId: GROUP_FEED,
         parts: [
-          { type: 'mention', text: '@申晗', userId: SELF_ID, openId: 'ou_self_inbound', name: '申晗' },
+          { type: 'mention', text: '@self', userId: SELF_ID, openId: 'ou_self_inbound', name: 'Self User' },
           { type: 'text', text: ' /botmux hydrated' },
         ],
       },
     });
     ctx.mock.changeBatches.push({
       cursor: 'cursor-hydrated-mention',
-      changes: [textChange(messageId, GROUP_FEED, '@申晗 /botmux hydrated')],
+      changes: [textChange(messageId, GROUP_FEED, '@self /botmux hydrated')],
     });
     const response = await bridgeCall({
       port: ctx.service.port,
@@ -365,12 +376,103 @@ describe('imUserBridge generic read-only inbound polling', () => {
       body: { platform: 'lark', cursor: 'cursor-cold', waitSec: 0 },
     });
     assert.equal(response.status, 200, response.rawText);
-    const events = response.json.events as unknown as ImUserBridgeInboundEvent[];
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
     assert.equal(events.length, 1);
-    assert.equal(events[0]?.text, '@申晗 /botmux hydrated');
+    assert.equal(events[0]?.text, '@self /botmux hydrated');
     assert.equal(events[0]?.mentions[0]?.isSelf, true);
     assert.equal(events[0]?.mentions[0]?.userId, SELF_ID);
     assert.equal(ctx.mock.requests.filter(request => request.pathname === `/agent/v1/messages/${messageId}`).length, 1);
+  });
+
+  it('parses sanitized real changes envelopes and compact details without losing the outer numeric id', async () => {
+    const ctx = await setup();
+    cleanups.push(ctx.close);
+    await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'now', waitSec: 0 },
+    });
+    const where = {
+      feedId: GROUP_FEED,
+      openChatId: 'oc_inbound_group',
+      chatType: 'group',
+      chatMode: 'group',
+      isExternal: false,
+      name: 'No Bot Group',
+    };
+    ctx.mock.setResponse('GET', '/agent/v1/messages/42001', {
+      item: {
+        id: 'msg:42001',
+        author: { id: OTHER_ID, name: 'Alice', userType: 'user' },
+        time: 1764501000222,
+        text: '@self /botmux real fixture',
+        where,
+        signals: { isMine: false, isAtMe: true, openMessageId: 'om_compact_42001' },
+        parts: [
+          { type: 'at', refId: SELF_ID, isAtMe: true, text: '@self', name: 'Self User' },
+          { type: 'text', text: ' /botmux real fixture' },
+        ],
+      },
+    });
+    ctx.mock.setResponse('GET', '/agent/v1/messages/42002', {
+      item: {
+        id: 'msg:42002',
+        author: { id: OTHER_ID, name: 'Alice', userType: 'user' },
+        time: 1764501000223,
+        text: 'thin envelope detail',
+        where,
+        signals: { isMine: false },
+        parts: [{ type: 'text', text: 'thin envelope detail' }],
+      },
+    });
+    ctx.mock.changeBatches.push({
+      cursor: 'cursor-real-fixture',
+      changes: [
+        {
+          seq: 101,
+          at: 1764501000222,
+          kind: 'message',
+          op: 'add',
+          id: 42001,
+          feedId: GROUP_FEED,
+          item: {
+            id: 'msg:42001',
+            author: { id: OTHER_ID, name: 'Alice', userType: 'user' },
+            time: 1764501000222,
+            text: '@self /botmux real fixture',
+            where,
+            signals: { isMine: false, isAtMe: true, openMessageId: 'om_compact_42001' },
+          },
+        },
+        { seq: 102, at: 1764501000223, kind: 'message', op: 'add', id: 42002, feedId: GROUP_FEED },
+      ],
+    });
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', sessionId: 'session-real-fixture', since: 'cursor-cold', waitSec: 0 },
+    });
+    assert.equal(response.status, 200, response.rawText);
+    const messages = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    assert.equal(messages.length, 2, response.rawText);
+    assert.equal(messages[0]?.providerMessageId, '42001');
+    assert.equal(messages[0]?.openMessageId, 'om_compact_42001');
+    assert.equal(messages[0]?.createdAtMs, 1764501000222);
+    assert.equal(messages[0]?.sender.userId, OTHER_ID);
+    assert.equal(messages[0]?.text, '@self /botmux real fixture');
+    assert.equal(messages[0]?.mentions[0]?.userId, SELF_ID);
+    assert.equal(messages[0]?.mentions[0]?.isSelf, true);
+    assert.equal(messages[1]?.providerMessageId, '42002');
+    assert.equal(messages[1]?.text, 'thin envelope detail');
+    assert.equal((response.json.self as Record<string, unknown>).id, SELF_ID);
+    const request = ctx.mock.requests.filter(item => item.pathname === '/agent/v1/changes').at(-1);
+    assert.equal(request?.query.since, 'cursor-cold');
+    assert.equal(request?.query.wait, '0');
+    assert.equal(request?.query.items, '0');
+    assert.equal(request?.query.cursor, undefined);
+    assert.equal(request?.query.waitSec, undefined);
   });
 
   it('degrades per-message detail and metadata failures while advancing the cursor safely', async () => {
@@ -396,11 +498,14 @@ describe('imUserBridge generic read-only inbound polling', () => {
           message: {
             messageId: '7620761272321400301',
             feedId: GROUP_FEED,
-            textPreview: '@申晗 /botmux degraded',
+            textPreview: '@self /botmux degraded',
             sender: { userId: OTHER_ID, name: 'Alice' },
           },
         },
         textChange('7620761272321400302', '7620761272321499999', 'metadata missing'),
+        { seq: 103, kind: 'message', op: 'add', item: { id: 'msg:not-numeric' } },
+        { seq: 104, kind: 'message', op: 'add', id: 42003, feedId: GROUP_FEED },
+        textChange('7620761272321400303', '', 'missing feed id'),
       ],
     });
     const response = await bridgeCall({
@@ -411,14 +516,64 @@ describe('imUserBridge generic read-only inbound polling', () => {
     });
     assert.equal(response.status, 200, response.rawText);
     assert.equal(response.json.cursor, 'cursor-after-degraded-enrich');
-    const events = response.json.events as unknown as ImUserBridgeInboundEvent[];
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
     assert.equal(events.length, 2);
-    assert.equal(events[0]?.text, '@申晗 /botmux degraded');
+    assert.equal(events[0]?.text, '@self /botmux degraded');
     assert.equal(events[0]?.chatId, 'oc_inbound_group');
     assert.equal(events[1]?.providerChatId, '7620761272321499999');
     assert.equal(events[1]?.chatId, '7620761272321499999');
     assert.equal(events[1]?.isExternal, true, 'Unknown external scope must fail conservatively');
+    const telemetryRaw = ctx.warnings.find(message => message.startsWith('{"event":"inbound_poll"'));
+    assert.ok(telemetryRaw, 'Expected one structured inbound telemetry record');
+    const telemetry = JSON.parse(telemetryRaw) as Record<string, unknown>;
+    assert.equal(telemetry.dropped, 3);
+    assert.equal(telemetry.degraded, 3);
+    assert.equal(telemetry.parseNull, 1);
+    assert.equal(telemetry.missingFeedId, 1);
+    assert.equal(telemetry.emptyEnvelope, 1);
+    assert.equal(telemetry.detailDegraded, 2);
+    assert.equal(telemetry.conversationDegraded, 1);
     assert.ok(!response.rawText.includes(AGENT_TOKEN));
+    assert.ok(!ctx.warnings.join('\n').includes(AGENT_TOKEN));
+  });
+
+  it('enforces a total enrichment budget and never emits an unhydrated thin envelope', async () => {
+    const ctx = await setup({ inboundEnrichBudgetMs: 0 });
+    cleanups.push(ctx.close);
+    await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'now', waitSec: 0 },
+    });
+    ctx.mock.changeBatches.push({
+      cursor: 'cursor-budget-exhausted',
+      changes: [
+        textChange('7620761272321400350', GROUP_FEED, 'full content survives budget exhaustion'),
+        { seq: 105, kind: 'message', op: 'add', id: 42004, feedId: GROUP_FEED },
+      ],
+    });
+    ctx.mock.resetRequests();
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'cursor-cold', waitSec: 0 },
+    });
+    assert.equal(response.status, 200, response.rawText);
+    const messages = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0]?.text, 'full content survives budget exhaustion');
+    assert.equal(messages[0]?.chatId, GROUP_FEED);
+    assert.equal(ctx.mock.requests.some(request => /^\/agent\/v1\/messages\/\d+$/.test(request.pathname)), false);
+    assert.equal(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`), false);
+    const telemetryRaw = ctx.warnings.find(message => message.startsWith('{"event":"inbound_poll"'));
+    assert.ok(telemetryRaw);
+    const telemetry = JSON.parse(telemetryRaw) as Record<string, unknown>;
+    assert.equal(telemetry.budgetExhausted, 2);
+    assert.equal(telemetry.dropped, 1);
+    assert.equal(telemetry.degraded, 2);
+    assert.equal(telemetry.emptyEnvelope, 1);
   });
 
   it('waits for long polling without premature timeout and sanitizes upstream timeout errors', async () => {
@@ -442,7 +597,10 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.ok(Date.now() - startedAt >= 40, 'Bridge must not return before the upstream long poll');
     assert.equal(waited.json.cursor, 'cursor-long-poll');
     const request = ctx.mock.requests.filter(item => item.pathname === '/agent/v1/changes').at(-1);
-    assert.equal(request?.query.waitSec, '1');
+    assert.equal(request?.query.wait, '1');
+    assert.equal(request?.query.items, '0');
+    assert.equal(request?.query.waitSec, undefined);
+    assert.equal(request?.query.cursor, undefined);
     assert.equal(request?.query.limit, '50');
 
     ctx.mock.setResponse(
@@ -460,6 +618,27 @@ describe('imUserBridge generic read-only inbound polling', () => {
     assert.equal(timedOut.status, 504);
     assert.equal(timedOut.json.code, 'upstream_timeout');
     assert.ok(!timedOut.rawText.includes(AGENT_TOKEN));
+  });
+
+  it('surfaces a clear CHANGES_UNAVAILABLE signal when the upstream journal is disabled', async () => {
+    const ctx = await setup();
+    cleanups.push(ctx.close);
+    ctx.mock.setResponse(
+      'GET',
+      '/agent/v1/changes',
+      { code: 'CHANGES_UNAVAILABLE', message: `changes journal disabled ${AGENT_TOKEN}` },
+      503,
+    );
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'now', waitSec: 0 },
+    });
+    assert.equal(response.status, 503);
+    assert.equal(response.json.code, 'CHANGES_UNAVAILABLE');
+    assert.match(String(response.json.message), /changes journal.*enable/i);
+    assert.ok(!response.rawText.includes(AGENT_TOKEN));
   });
 
   it('sends quote and thread replies directly with numeric feed and provider message IDs', async () => {

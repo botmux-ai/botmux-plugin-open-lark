@@ -25,17 +25,17 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         {
           key: '@_user_1',
           id: { user_id: '700-self', open_id: 'ou_self', union_id: 'on_self' },
-          name: '申晗',
+          name: 'Self User',
         },
       ],
       parts: [
-        { type: 'mention', text: '@申晗', userId: '700-self', name: '申晗' },
+        { type: 'mention', text: '@self', userId: '700-self', name: 'Self User' },
         { type: 'text', text: ' /botmux hi\u0000' },
         { type: 'file', fileKey: 'file-private-key' },
       ],
     });
     assert.ok(message);
-    assert.equal(message.text, '@申晗 /botmux hi');
+    assert.equal(message.text, '@self /botmux hi');
     assert.equal(message.hasFullContent, true);
     assert.equal(message.hasAttachments, true);
     assert.deepEqual(message.mentions, [
@@ -44,7 +44,7 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         userId: '700-self',
         openId: 'ou_self',
         unionId: 'on_self',
-        name: '申晗',
+        name: 'Self User',
       },
     ]);
     assert.equal(message.senderUserId, '700-other');
@@ -55,22 +55,64 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
     assert.equal(message.conversation?.isExternal, false);
   });
 
+  it('parses real seq/id/item compact envelopes, refId/isAtMe details, and op/gone removals', () => {
+    const envelope = parseOpenLarkInboundMessage({
+      seq: 101,
+      at: 1764501000100,
+      kind: 'message',
+      op: 'add',
+      id: 42001,
+      feedId: '42000',
+      item: {
+        id: 'msg:999999',
+        author: { id: '700-other', name: 'Alice', userType: 'user' },
+        time: 1764501000123,
+        text: '@self /botmux compact',
+        where: { feedId: '42000', openChatId: 'oc_compact', kind: 'group', isExternal: false },
+        signals: { isMine: false, openMessageId: 'om_compact_42001' },
+      },
+    });
+    assert.ok(envelope);
+    assert.equal(envelope.messageId, '42001', 'Outer numeric id must win over item.id');
+    assert.equal(envelope.feedId, '42000');
+    assert.equal(envelope.senderUserId, '700-other');
+    assert.equal(envelope.createTimeMs, 1764501000123);
+    assert.equal(envelope.text, '@self /botmux compact');
+    assert.equal(envelope.openMessageId, 'om_compact_42001');
+    assert.equal(envelope.conversation?.openChatId, 'oc_compact');
+
+    const detail = parseOpenLarkInboundMessage({
+      item: {
+        id: 'msg:42001',
+        parts: [{ type: 'at', refId: 'ou_self', isAtMe: true, text: '@self' }],
+      },
+    });
+    assert.equal(detail?.messageId, '42001');
+    assert.equal(detail?.mentions[0]?.openId, 'ou_self');
+    assert.equal(detail?.mentions[0]?.isSelf, true);
+
+    const recalled = parseOpenLarkInboundMessage({ id: 42002, op: 'recall', feedId: '42000' });
+    const gone = parseOpenLarkInboundMessage({ id: 42003, op: 'delete', feedId: '42000', gone: true });
+    assert.equal(recalled?.isRemoved, true);
+    assert.equal(gone?.isRemoved, true);
+  });
+
   it('synthesizes missing mention text and degrades to a sanitized preview without parts', () => {
     const fromParts = parseOpenLarkInboundMessage({
       messageId: '1001',
       parts: [
-        { type: 'at', user_id: '700-self', name: '申晗' },
+        { type: 'at', user_id: '700-self', name: 'self' },
         { type: 'text', text: ' /botmux status' },
       ],
     });
-    assert.equal(fromParts?.text, '@申晗 /botmux status');
+    assert.equal(fromParts?.text, '@self /botmux status');
     assert.equal(fromParts?.mentions[0]?.userId, '700-self');
 
     const preview = parseOpenLarkInboundMessage({
       messageId: '1002',
-      textPreview: '@申晗 /botmux hi\u0007',
+      textPreview: '@self /botmux hi\u0007',
     });
-    assert.equal(preview?.text, '@申晗 /botmux hi');
+    assert.equal(preview?.text, '@self /botmux hi');
     assert.equal(preview?.hasFullContent, false);
   });
 

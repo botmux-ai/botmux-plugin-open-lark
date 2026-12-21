@@ -68,7 +68,9 @@ export interface StartServiceOptions {
   statusTimeoutMs?: number;
   statusCacheTtlMs?: number;
   emojiCacheTtlMs?: number;
+  inboundEnrichBudgetMs?: number;
   configPollIntervalMs?: number;
+  warn?: (message: string) => void;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -170,6 +172,8 @@ export async function startOpenLarkService(
     statusTimeoutMs: opts.statusTimeoutMs,
     statusCacheTtlMs: opts.statusCacheTtlMs,
     emojiCacheTtlMs: opts.emojiCacheTtlMs,
+    inboundEnrichBudgetMs: opts.inboundEnrichBudgetMs,
+    warn: opts.warn,
   });
 
   const startedAtMs = Date.now();

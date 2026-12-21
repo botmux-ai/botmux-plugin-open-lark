@@ -398,17 +398,17 @@ export class MockOpenLarkServer {
     }
 
     if (method === 'GET' && pathname === '/agent/v1/changes') {
-      const waitSec = Number(query.waitSec);
+      const wait = Number(query.wait);
       const limit = Number(query.limit);
       if (
-        !hasOnlyKeys(query, ['kinds', 'cursor', 'since', 'waitSec', 'limit']) ||
+        !hasOnlyKeys(query, ['kinds', 'since', 'wait', 'limit', 'items']) ||
         query.kinds !== 'message' ||
-        (!query.cursor && query.since !== 'now') ||
-        (query.cursor !== undefined && query.since !== undefined) ||
-        !Number.isInteger(waitSec) || waitSec < 0 || waitSec > 25 ||
-        !Number.isInteger(limit) || limit < 1 || limit > 50
+        typeof query.since !== 'string' || !query.since ||
+        !Number.isInteger(wait) || wait < 0 || wait > 25 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 500 ||
+        (query.items !== undefined && query.items !== '0' && query.items !== '1')
       ) {
-        return fail('INVALID_CHANGES_QUERY', 'message changes require cursor/since, bounded waitSec and limit');
+        return fail('INVALID_CHANGES_QUERY', 'message changes require since, bounded wait/limit and optional items');
       }
     }
 
@@ -671,14 +671,14 @@ export class MockOpenLarkServer {
     if (method === 'GET' && url.pathname === '/agent/v1/changes') {
       const delayMs = this.changeBatches[0]?.delayMs ?? this.changesDelayMs;
       if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
-      if (!query.cursor) {
+      if (query.since === 'now') {
         this.sendJson(res, 200, { items: [], nextCursor: this.coldChangeCursor, hasMore: false });
         return;
       }
       const batch = this.changeBatches.shift();
       this.sendJson(res, 200, {
         items: batch?.changes ?? [],
-        nextCursor: batch?.cursor ?? query.cursor,
+        nextCursor: batch?.cursor ?? query.since,
         hasMore: batch?.more ?? false,
       });
       return;
