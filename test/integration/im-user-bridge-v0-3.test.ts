@@ -152,20 +152,21 @@ describe('imUserBridge v0.3 backward-compatible protocol extensions', () => {
     mock.reactions.length = 0;
   });
 
-  it('advertises every v0.3 feature and extension endpoint without changing capabilities', async () => {
+  it('advertises every v0.3 feature and extension endpoint alongside additive inbound capability', async () => {
     const status = await bridgeCall({
       port: service.port,
       method: 'GET',
       path: '/botmux/im-user-bridge/status?fresh=1',
     });
     assert.equal(status.status, 200);
-    assert.deepEqual(status.json.capabilities, ['status', 'send', 'react']);
+    assert.deepEqual(status.json.capabilities, ['status', 'send', 'react', 'inbound']);
     assert.deepEqual(status.json.features, IM_USER_BRIDGE_FEATURES);
     assert.deepEqual(status.json.features, {
       image: true,
       file: true,
       quote: true,
       react: true,
+      inboundPoll: true,
       mentions: true,
       emojis: true,
       richText: true,

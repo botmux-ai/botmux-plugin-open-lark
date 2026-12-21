@@ -4,6 +4,7 @@ import { watch as fsWatch, realpathSync, type FSWatcher } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  ImUserBridgeInboundPollRequest,
   ImUserBridgeMembersRequest,
   ImUserBridgeReactRequest,
   ImUserBridgeSendRequest,
@@ -67,7 +68,9 @@ export interface StartServiceOptions {
   statusTimeoutMs?: number;
   statusCacheTtlMs?: number;
   emojiCacheTtlMs?: number;
+  inboundEnrichBudgetMs?: number;
   configPollIntervalMs?: number;
+  warn?: (message: string) => void;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -169,6 +172,8 @@ export async function startOpenLarkService(
     statusTimeoutMs: opts.statusTimeoutMs,
     statusCacheTtlMs: opts.statusCacheTtlMs,
     emojiCacheTtlMs: opts.emojiCacheTtlMs,
+    inboundEnrichBudgetMs: opts.inboundEnrichBudgetMs,
+    warn: opts.warn,
   });
 
   const startedAtMs = Date.now();
@@ -259,11 +264,24 @@ export async function startOpenLarkService(
       }
 
       if (pathname === IM_USER_BRIDGE_ENDPOINTS.status) {
-        if (method !== 'GET') {
-          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use GET' });
+        if (method !== 'GET' && method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use GET or POST' });
           return;
         }
-        const requestedPlatform = parsedUrl.searchParams.get('platform')?.trim();
+        let requestedPlatform = parsedUrl.searchParams.get('platform')?.trim();
+        if (method === 'POST') {
+          const raw = await readRawBodyBounded(req, {
+            maxBytes: MAX_BRIDGE_BODY_BYTES,
+            timeoutMs: 10_000,
+          });
+          const body = parseJsonBody(raw);
+          if (body.platform !== undefined && typeof body.platform !== 'string') {
+            throw new BridgeProtocolError(400, 'unsupported_platform', 'platform must be "lark".');
+          }
+          requestedPlatform = typeof body.platform === 'string'
+            ? body.platform.trim()
+            : requestedPlatform;
+        }
         if (requestedPlatform && requestedPlatform !== 'lark') {
           sendJson(res, 400, {
             ok: false,
@@ -314,6 +332,21 @@ export async function startOpenLarkService(
           throw new BridgeProtocolError(400, 'invalid_media_key', 'Exactly one emoji media key is required.');
         }
         sendEmojiMedia(res, await engine.getEmojiMedia(keys[0]!));
+        return;
+      }
+
+      if (pathname === IM_USER_BRIDGE_ENDPOINTS.inboundPoll) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'method_not_allowed', message: 'Use POST' });
+          return;
+        }
+        const raw = await readRawBodyBounded(req, {
+          maxBytes: MAX_BRIDGE_BODY_BYTES,
+          timeoutMs: 10_000,
+        });
+        const body = parseJsonBody(raw) as unknown as ImUserBridgeInboundPollRequest;
+        const result = await engine.pollInbound(body);
+        sendJson(res, 200, result);
         return;
       }
 

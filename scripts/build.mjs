@@ -173,11 +173,12 @@ async function main() {
     writeJson(join(stagingDir, 'im-user-bridge', 'index.json'), {
       schemaVersion: 1,
       platforms: ['lark'],
-      capabilities: ['status', 'send', 'react'],
+      capabilities: ['status', 'send', 'react', 'inbound'],
       endpoints: {
         status: '/botmux/im-user-bridge/status',
         send: '/botmux/im-user-bridge/send',
         react: '/botmux/im-user-bridge/react',
+        inboundPoll: '/botmux/im-user-bridge/inbound/poll',
       },
     });
 

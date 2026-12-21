@@ -238,9 +238,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
       assert.deepEqual(s4.json.user, {
         id: '70011223344',
         name: 'Integration User',
+        userId: '70011223344',
         avatarUrl: 'https://example.invalid/integration-user.png',
       });
-      assert.deepEqual(s4.json.capabilities, ['status', 'send', 'react']);
+      assert.deepEqual(s4.json.capabilities, ['status', 'send', 'react', 'inbound']);
       assert.equal(typeof s4.json.detail, 'string');
       assert.ok((s4.json.detail as string).length > 0);
       assert.ok(!s4.rawText.includes(AGENT_TOKEN));

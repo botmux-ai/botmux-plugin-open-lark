@@ -118,11 +118,12 @@ function validateDistLayout() {
   assert.deepEqual(bridgeJson, {
     schemaVersion: 1,
     platforms: ['lark'],
-    capabilities: ['status', 'send', 'react'],
+    capabilities: ['status', 'send', 'react', 'inbound'],
     endpoints: {
       status: '/botmux/im-user-bridge/status',
       send: '/botmux/im-user-bridge/send',
       react: '/botmux/im-user-bridge/react',
+      inboundPoll: '/botmux/im-user-bridge/inbound/poll',
     },
   });
 
@@ -203,7 +204,7 @@ async function validateStandaloneDistCopy() {
     const urls = defCustom.urls({ host: '[::1]', env: {}, port: 19555 });
     assert.equal(urls.healthUrl, 'http://[::1]:19555/health');
 
-    // Built service advertises v0.3 through status.features only; manifest remains exact v1.
+    // Built service advertises v0.3 features and the additive inbound v1 capability.
     const runnerMod = await import(pathToFileURL(join(copiedDist, 'service', 'runner.js')).href);
     const running = await runnerMod.startOpenLarkService({
       pluginHome: fakeHome,
@@ -219,12 +220,13 @@ async function validateStandaloneDistCopy() {
       });
       assert.equal(statusResponse.status, 200);
       const status = await statusResponse.json();
-      assert.deepEqual(status.capabilities, ['status', 'send', 'react']);
+      assert.deepEqual(status.capabilities, ['status', 'send', 'react', 'inbound']);
       assert.deepEqual(status.features, {
         image: true,
         file: true,
         quote: true,
         react: true,
+        inboundPoll: true,
         mentions: true,
         emojis: true,
         richText: true,

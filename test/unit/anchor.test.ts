@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   findBestAnchorMatch,
+  isOpenLarkProviderMessageId,
   isPageOlderThanAnchor,
   normalizeAnchorTimeMs,
 } from '../../src/openlark/anchor.ts';
@@ -94,6 +95,13 @@ describe('Open Lark anchor matching engine', () => {
       anchor: { senderName: 'Bob' },
     });
     assert.equal(matched, null);
+  });
+
+  it('passes numeric provider message IDs through without treating them as om_ IDs', () => {
+    assert.equal(isOpenLarkProviderMessageId('7620761272321100001'), true);
+    assert.equal(isOpenLarkProviderMessageId('om_7620761272321100001'), false);
+    assert.equal(isOpenLarkProviderMessageId('123abc'), false);
+    assert.equal(isOpenLarkProviderMessageId(' 123'), false);
   });
 
   it('normalizes second-precision timestamps to milliseconds and stops scanning older pages', () => {

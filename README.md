@@ -16,7 +16,8 @@ Official lightweight **IM User Bridge** and **MCP** plugin for [Botmux](https://
   - Send top-level chat messages, thread replies, and single-message quote replies as your own Lark identity. Images and files are supported, including attachment-only messages, captioned/mentioned multi-image rich messages, and inline `￼<inlineId>￼` image placement.<br>支持主会话消息、话题回复、单条消息引用回复，以及纯附件、图片配文、@Bot 多图富文本和 `￼<inlineId>￼` 图文混排。
   - Backward-compatible v0.3 composer support adds member autocomplete, the native emoji catalog, explicit mentions, `simple` / `rich` / `markdown` / `post` editor types, and optional titles.<br>向后兼容的 v0.3 输入框能力包括成员联想、原生表情目录、显式提及、四种编辑器类型和可选标题。
   - Add or remove emoji reactions (`POST /botmux/im-user-bridge/react`).<br>支持添加和取消表情回应。
-  - Live bridge/account readiness (`GET /botmux/im-user-bridge/status`) with an optional `features` advertisement. The v1 manifest and `capabilities: ["status", "send", "react"]` remain unchanged for older Botmux releases.<br>状态接口通过可选 `features` 声明扩展能力；v1 manifest 与能力白名单保持不变，旧版 Botmux 可直接忽略新字段。
+  - Live bridge/account readiness (`GET/POST /botmux/im-user-bridge/status`) with `features` and all available account IDs. The additive `inbound` capability and `inboundPoll` feature let current Botmux releases discover generic inbound polling; older releases can ignore both.<br>状态接口通过 `features` 和完整账号 ID 声明扩展能力；新增 `inbound` / `inboundPoll` 均为向后兼容的增量声明。
+  - Generic read-only inbound listening (`POST /botmux/im-user-bridge/inbound/poll`) for every group and human-to-human DM visible to the logged-in Lark user, without adding a Lark Bot to the chat.<br>通用只读入站监听覆盖当前飞书个人账号可见的任意群聊与真人私聊，无需把飞书 Bot 拉入群。
 - **Persistent Bounded ID Mapping Cache & Deep Read-Only Resolution**:
   - Atomically persists `oc_... → numeric feedId` and `om_... → numeric messageId` mappings with bounded LRU eviction (`0600` permissions).
   - Supports both legacy cursor pagination and Open Lark `hasOlder` / `nextOlderCursor → beforePosition`. After five bounded recent pages, high-confidence anchors can use read-only time-window or text search plus at most six detail lookups.<br>同时兼容真实 Open Lark 位置分页和旧 cursor 约定；近页未命中后通过严格只读的时间窗/文本检索定位沉底老消息，最多补齐 6 条候选详情。
@@ -114,11 +115,12 @@ Manifest emitted at `dist/im-user-bridge/index.json`:
 {
   "schemaVersion": 1,
   "platforms": ["lark"],
-  "capabilities": ["status", "send", "react"],
+  "capabilities": ["status", "send", "react", "inbound"],
   "endpoints": {
     "status": "/botmux/im-user-bridge/status",
     "send": "/botmux/im-user-bridge/send",
-    "react": "/botmux/im-user-bridge/react"
+    "react": "/botmux/im-user-bridge/react",
+    "inboundPoll": "/botmux/im-user-bridge/inbound/poll"
   }
 }
 ```
@@ -129,6 +131,10 @@ Older Botmux releases can ignore this optional status field; it does not alter t
 
 旧版 Botmux 可自动忽略以下可选状态字段；manifest schema 和能力白名单不变。
 
+`GET /botmux/im-user-bridge/status` accepts the optional `platform=lark` query parameter. `POST /botmux/im-user-bridge/status` accepts the JSON body `{ "platform": "lark" }` (an empty JSON object is also valid). Both methods return the same capabilities, features, and available account identity; `?fresh=1` bypasses the short status cache.
+
+`GET /status` 支持可选 `platform=lark` 查询参数；`POST /status` 支持 JSON body `{ "platform": "lark" }` 或空对象。两种方法返回相同的能力与账号信息，`?fresh=1` 可绕过短时状态缓存。
+
 ```json
 {
   "features": {
@@ -136,6 +142,7 @@ Older Botmux releases can ignore this optional status field; it does not alter t
     "file": true,
     "quote": true,
     "react": true,
+    "inboundPoll": true,
     "mentions": true,
     "emojis": true,
     "richText": true,
@@ -156,6 +163,28 @@ Older Botmux releases can ignore this optional status field; it does not alter t
 `POST /botmux/im-user-bridge/send` accepts an optional `attachments` array. Each item contains `kind` (`image` or `file`), a safe `name`, a valid `mimeType`, canonical standard `dataBase64` without a `data:` prefix, and optional `size`, `width`, and `height`. Text may be `""` only when at least one attachment exists. Limits are **7 MiB per image**, **20 MiB per file**, **five attachments**, and **25 MiB combined decoded bytes**. The send route accepts at most 38 MiB of JSON; other bridge routes retain their tight body limits.
 
 发送接口新增可选 `attachments` 数组，并严格校验类型、安全文件名、MIME、标准 base64 和解码字节数。单图 7 MiB、单文件 20 MiB、最多 5 个附件、总解码大小 25 MiB；仅发送路由放宽到 38 MiB JSON，其他路由仍保持紧边界。错误响应不会回显 base64 正文或 Token。
+
+### Generic Read-Only Inbound Polling / 通用只读入站监听
+
+**Availability / 发布顺序：** Inbound requires a Botmux Core release containing deepcoldy/botmux PR #5798 and an Open Lark server with the changes journal enabled. The plugin's future v0.4.0 release will follow that Core release; the manifest already advertises `inbound` / `endpoints.inboundPoll` for the aligned protocol. If the journal is disabled, polling fails clearly with `503 CHANGES_UNAVAILABLE`.
+
+入站能力要求 Botmux Core 已包含并发版 deepcoldy/botmux#5798，同时 Open Lark 必须启用 changes journal。插件 v0.4.0 将在该 Core 版本发布后再发版；当前清单已按对齐协议声明 `inbound` / `endpoints.inboundPoll`。journal 未启用时返回明确的 `503 CHANGES_UNAVAILABLE`。
+
+`POST /botmux/im-user-bridge/inbound/poll` accepts `{ platform: "lark", sessionId?, since?, cursor?, waitSec?, limit? }`. Core PR #5798 uses `since: "now" | <cursor>`; `cursor` remains a backward-compatible alias. With neither field, the plugin uses `since=now` and returns only the current watermark without replaying old messages. `waitSec` defaults to 20 and is clamped to 0–25; `limit` defaults to 30 and is clamped to 1–50. Upstream requests always use Open Lark's real `since=<cursor>&wait=<seconds>&limit=<n>&items=0` schema, with ten seconds of HTTP timeout margin beyond the long-poll wait.
+
+请求支持主仓 PR #5798 的 `since: "now" | <cursor>` 与可选 `sessionId`，并保留 `cursor` 兼容别名。未提供游标时按 `since=now` 冷启动，只返回水位、不回放历史。上游严格使用真实 Open Lark `since/wait/limit/items=0` 参数，瘦信封再通过只读消息详情补全；HTTP 超时额外预留 10 秒。
+
+Successful responses contain the next `cursor`, `more`, a `self` object with non-empty `id`, and canonical `messages`. `events` remains a transitional alias with identical sanitized data. Every message exposes stable provider/open message IDs, provider/open chat IDs, `group` / `p2p` chat type, `group` / `topic` / `direct` mode, conservative external-scope classification, thread roots, sender identity with strict `isSelf`, structured mentions with `isSelf`, cleaned text (including a leading `@name`), attachment presence, and millisecond creation time. Compact `author/time/text/where/signals`, outer numeric change IDs, `msg:<id>` detail IDs, and `parts[].refId/isAtMe` are supported. A short-TTL conversation cache stores both feed/open-chat directions. Detail and metadata enrichment share a bounded total time budget; parse/drop/degrade counters are emitted as structured redacted logs, and individual failures never prevent the batch cursor from advancing.
+
+响应以 `messages` 为主字段并保留 `events` 过渡别名，`self.id` 始终非空。解析兼容真实 compact `author/time/text/where/signals`、外层数字 ID、`msg:<id>` 详情 ID 和 `parts[].refId/isAtMe`。补全共享总时间预算；parse null、缺 feedId、空瘦信封与降级次数以结构化脱敏日志输出，单条失败不会拖垮整批游标。
+
+Inbound upstream access is **GET-only**: `/agent/v1/changes?kinds=message`, conversation metadata, and optional message details. System, recalled, and deleted messages are omitted. The route never calls read-position, unread, read-all, acknowledgement, pin, or any other state-changing API. Responses and warnings pass through `SecretRegistry` redaction.
+
+入站上游严格只读，仅调用 changes、会话元信息和可选消息详情的 GET；系统、撤回和删除消息不会回放，绝不调用已读位置、未读、全部已读、ack 或 pins 等写状态接口，响应与告警统一脱敏。
+
+`send` accepts either numeric `feedId` / provider message IDs or `oc_...` / `om_...` IDs for chat, quote, and thread targeting. Numeric IDs pass through directly without doomed `om_...` resolution. Successful sends retain legacy `messageId` and also return the same value as `providerMessageId`, plus `openMessageId` when available, for Core echo suppression.
+
+发送接口的会话、引用和话题目标均兼容数字 provider ID 与 `oc_...` / `om_...`；数字 ID 直接透传。成功响应保留 `messageId`，并返回 `providerMessageId` 及可得时的 `openMessageId`，供 Core 持久化防自我回声。
 
 ### v0.3 Composer Routes / 输入框扩展路由
 
