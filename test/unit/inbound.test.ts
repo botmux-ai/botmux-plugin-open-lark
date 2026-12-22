@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import {
   clampInboundLimit,
   clampInboundWaitSec,
@@ -34,11 +33,12 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         { type: 'file', fileKey: 'file-private-key' },
       ],
     });
-    assert.ok(message);
-    assert.equal(message.text, '@self /botmux hi');
-    assert.equal(message.hasFullContent, true);
-    assert.equal(message.hasAttachments, true);
-    assert.deepEqual(message.mentions, [
+    expect(message).toBeTruthy();
+    if (!message) throw new Error('expected parsed inbound message');
+    expect(message.text).toBe('@self /botmux hi');
+    expect(message.hasFullContent).toBe(true);
+    expect(message.hasAttachments).toBe(true);
+    expect(message.mentions).toEqual([
       {
         key: '@_user_1',
         userId: '700-self',
@@ -47,12 +47,12 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         name: 'Self User',
       },
     ]);
-    assert.equal(message.senderUserId, '700-other');
-    assert.equal(message.senderOpenId, 'ou_other');
-    assert.equal(message.rootMessageId, '7620761272321400000');
-    assert.equal(message.parentMessageId, '7620761272321399999');
-    assert.equal(message.conversation?.chatMode, 'topic');
-    assert.equal(message.conversation?.isExternal, false);
+    expect(message.senderUserId).toBe('700-other');
+    expect(message.senderOpenId).toBe('ou_other');
+    expect(message.rootMessageId).toBe('7620761272321400000');
+    expect(message.parentMessageId).toBe('7620761272321399999');
+    expect(message.conversation?.chatMode).toBe('topic');
+    expect(message.conversation?.isExternal).toBe(false);
   });
 
   it('parses real seq/id/item compact envelopes, refId/isAtMe details, and op/gone removals', () => {
@@ -72,14 +72,15 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         signals: { isMine: false, openMessageId: 'om_compact_42001' },
       },
     });
-    assert.ok(envelope);
-    assert.equal(envelope.messageId, '42001', 'Outer numeric id must win over item.id');
-    assert.equal(envelope.feedId, '42000');
-    assert.equal(envelope.senderUserId, '700-other');
-    assert.equal(envelope.createTimeMs, 1764501000123);
-    assert.equal(envelope.text, '@self /botmux compact');
-    assert.equal(envelope.openMessageId, 'om_compact_42001');
-    assert.equal(envelope.conversation?.openChatId, 'oc_compact');
+    expect(envelope).toBeTruthy();
+    if (!envelope) throw new Error('expected parsed inbound envelope');
+    expect(envelope.messageId, 'Outer numeric id must win over item.id').toBe('42001');
+    expect(envelope.feedId).toBe('42000');
+    expect(envelope.senderUserId).toBe('700-other');
+    expect(envelope.createTimeMs).toBe(1764501000123);
+    expect(envelope.text).toBe('@self /botmux compact');
+    expect(envelope.openMessageId).toBe('om_compact_42001');
+    expect(envelope.conversation?.openChatId).toBe('oc_compact');
 
     const detail = parseOpenLarkInboundMessage({
       item: {
@@ -87,23 +88,23 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         parts: [{ type: 'at', refId: 'ou_self', isAtMe: true, text: '@self' }],
       },
     });
-    assert.equal(detail?.messageId, '42001');
-    assert.equal(detail?.mentions[0]?.openId, 'ou_self');
-    assert.equal(detail?.mentions[0]?.isSelf, true);
+    expect(detail?.messageId).toBe('42001');
+    expect(detail?.mentions[0]?.openId).toBe('ou_self');
+    expect(detail?.mentions[0]?.isSelf).toBe(true);
 
     const prefixedDetail = parseOpenLarkInboundMessage({ item: { id: 'msg:42001' } });
-    assert.equal(prefixedDetail?.messageId, '42001');
+    expect(prefixedDetail?.messageId).toBe('42001');
     const nonNumericDetail = parseOpenLarkInboundMessage({
       id: 42004,
       item: { id: 'om_detail_alias', text: 'outer id remains authoritative' },
     });
-    assert.equal(nonNumericDetail?.messageId, '42004');
-    assert.equal(nonNumericDetail?.text, 'outer id remains authoritative');
+    expect(nonNumericDetail?.messageId).toBe('42004');
+    expect(nonNumericDetail?.text).toBe('outer id remains authoritative');
 
     const recalled = parseOpenLarkInboundMessage({ id: 42002, op: 'recall', feedId: '42000' });
     const gone = parseOpenLarkInboundMessage({ id: 42003, op: 'delete', feedId: '42000', gone: true });
-    assert.equal(recalled?.isRemoved, true);
-    assert.equal(gone?.isRemoved, true);
+    expect(recalled?.isRemoved).toBe(true);
+    expect(gone?.isRemoved).toBe(true);
   });
 
   it('synthesizes missing mention text and degrades to a sanitized preview without parts', () => {
@@ -114,15 +115,15 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
         { type: 'text', text: ' /botmux status' },
       ],
     });
-    assert.equal(fromParts?.text, '@self /botmux status');
-    assert.equal(fromParts?.mentions[0]?.userId, '700-self');
+    expect(fromParts?.text).toBe('@self /botmux status');
+    expect(fromParts?.mentions[0]?.userId).toBe('700-self');
 
     const preview = parseOpenLarkInboundMessage({
       messageId: '1002',
       textPreview: '@self /botmux hi\u0007',
     });
-    assert.equal(preview?.text, '@self /botmux hi');
-    assert.equal(preview?.hasFullContent, false);
+    expect(preview?.text).toBe('@self /botmux hi');
+    expect(preview?.hasFullContent).toBe(false);
   });
 
   it('recognizes system, recalled, deleted, and bot messages without exposing raw content fields', () => {
@@ -133,23 +134,23 @@ describe('inbound Open Lark message parsing and long-poll bounds', () => {
       messageId: '4',
       sender: { id: 'bot-1', userType: 'agent', name: 'Automation' },
     });
-    assert.equal(system?.isSystem, true);
-    assert.equal(recalled?.isRemoved, true);
-    assert.equal(deleted?.isRemoved, true);
-    assert.equal(bot?.senderType, 'bot');
-    assert.equal('parts' in (bot as unknown as Record<string, unknown>), false);
-    assert.equal('attachments' in (bot as unknown as Record<string, unknown>), false);
+    expect(system?.isSystem).toBe(true);
+    expect(recalled?.isRemoved).toBe(true);
+    expect(deleted?.isRemoved).toBe(true);
+    expect(bot?.senderType).toBe('bot');
+    expect('parts' in (bot as unknown as Record<string, unknown>)).toBe(false);
+    expect('attachments' in (bot as unknown as Record<string, unknown>)).toBe(false);
   });
 
   it('clamps poll controls and always leaves a ten-second HTTP timeout margin', () => {
-    assert.equal(clampInboundWaitSec(undefined), 20);
-    assert.equal(clampInboundWaitSec(-4), 0);
-    assert.equal(clampInboundWaitSec(99), 25);
-    assert.equal(clampInboundLimit(undefined), 30);
-    assert.equal(clampInboundLimit(0), 1);
-    assert.equal(clampInboundLimit(500), 50);
-    assert.equal(inboundPollTimeoutMs(0), 10_000);
-    assert.equal(inboundPollTimeoutMs(20), 30_000);
-    assert.equal(inboundPollTimeoutMs(25), 35_000);
+    expect(clampInboundWaitSec(undefined)).toBe(20);
+    expect(clampInboundWaitSec(-4)).toBe(0);
+    expect(clampInboundWaitSec(99)).toBe(25);
+    expect(clampInboundLimit(undefined)).toBe(30);
+    expect(clampInboundLimit(0)).toBe(1);
+    expect(clampInboundLimit(500)).toBe(50);
+    expect(inboundPollTimeoutMs(0)).toBe(10_000);
+    expect(inboundPollTimeoutMs(20)).toBe(30_000);
+    expect(inboundPollTimeoutMs(25)).toBe(35_000);
   });
 });

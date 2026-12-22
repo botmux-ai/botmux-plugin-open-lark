@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,26 +19,26 @@ import { PersistentIdCache, makeCacheNamespaceKey } from '../../src/state/cache.
 
 describe('Config validation, 0600 token storage, and bounded atomic ID cache', () => {
   it('validates HTTP/HTTPS Open Lark base URLs and rejects unsafe schemes/hosts', () => {
-    assert.equal(validateOpenLarkBaseUrl('http://127.0.0.1:8081/'), 'http://127.0.0.1:8081');
-    assert.equal(validateOpenLarkBaseUrl('http://127.0.0.1:8081/agent/v1'), 'http://127.0.0.1:8081');
-    assert.equal(validateOpenLarkBaseUrl('https://open-lark.local:8443'), 'https://open-lark.local:8443');
+    expect(validateOpenLarkBaseUrl('http://127.0.0.1:8081/')).toBe('http://127.0.0.1:8081');
+    expect(validateOpenLarkBaseUrl('http://127.0.0.1:8081/agent/v1')).toBe('http://127.0.0.1:8081');
+    expect(validateOpenLarkBaseUrl('https://open-lark.local:8443')).toBe('https://open-lark.local:8443');
 
-    assert.throws(() => validateOpenLarkBaseUrl('ftp://127.0.0.1:8081'));
-    assert.throws(() => validateOpenLarkBaseUrl('http://user:pass@127.0.0.1:8081'));
-    assert.throws(() => validateOpenLarkBaseUrl('http://127.0.0.1:8081?token=abc'));
-    assert.throws(() => validateOpenLarkBaseUrl('http://169.254.169.254/latest'));
-    assert.throws(() => validateOpenLarkBaseUrl('not-a-url'));
+    expect(() => validateOpenLarkBaseUrl('ftp://127.0.0.1:8081')).toThrow();
+    expect(() => validateOpenLarkBaseUrl('http://user:pass@127.0.0.1:8081')).toThrow();
+    expect(() => validateOpenLarkBaseUrl('http://127.0.0.1:8081?token=abc')).toThrow();
+    expect(() => validateOpenLarkBaseUrl('http://169.254.169.254/latest')).toThrow();
+    expect(() => validateOpenLarkBaseUrl('not-a-url')).toThrow();
   });
 
   it('validates optional accountIndex strictly as non-negative integer', () => {
-    assert.equal(parseOptionalAccountIndex(undefined), undefined);
-    assert.equal(parseOptionalAccountIndex(''), undefined);
-    assert.equal(parseOptionalAccountIndex(null), undefined);
-    assert.equal(parseOptionalAccountIndex(0), 0);
-    assert.equal(parseOptionalAccountIndex('2'), 2);
-    assert.throws(() => parseOptionalAccountIndex('-1'));
-    assert.throws(() => parseOptionalAccountIndex('1.5'));
-    assert.throws(() => parseOptionalAccountIndex('abc'));
+    expect(parseOptionalAccountIndex(undefined)).toBe(undefined);
+    expect(parseOptionalAccountIndex('')).toBe(undefined);
+    expect(parseOptionalAccountIndex(null)).toBe(undefined);
+    expect(parseOptionalAccountIndex(0)).toBe(0);
+    expect(parseOptionalAccountIndex('2')).toBe(2);
+    expect(() => parseOptionalAccountIndex('-1')).toThrow();
+    expect(() => parseOptionalAccountIndex('1.5')).toThrow();
+    expect(() => parseOptionalAccountIndex('abc')).toThrow();
   });
 
   it('persists token strictly in 0600 private/agent.token and never writes plaintext token to config.json or redacted output', async () => {
@@ -59,20 +58,20 @@ describe('Config validation, 0600 token storage, and bounded atomic ID cache', (
 
       const tokenStat = await fsp.stat(getAgentTokenPath(tmp));
       const cfgStat = await fsp.stat(getConfigPath(tmp));
-      assert.equal(tokenStat.mode & 0o777, 0o600);
-      assert.equal(cfgStat.mode & 0o777, 0o600);
+      expect(tokenStat.mode & 0o777).toBe(0o600);
+      expect(cfgStat.mode & 0o777).toBe(0o600);
 
       const rawConfigJson = await fsp.readFile(getConfigPath(tmp), 'utf8');
-      assert.ok(!rawConfigJson.includes(secretToken), 'config.json must not contain plaintext token');
+      expect(!rawConfigJson.includes(secretToken), 'config.json must not contain plaintext token').toBeTruthy();
 
       const loaded = await loadPluginSettings(tmp);
-      assert.equal(loaded.config.openLark.baseUrl, 'http://127.0.0.1:9091');
-      assert.equal(loaded.config.openLark.accountIndex, 1);
-      assert.equal(loaded.token, secretToken);
+      expect(loaded.config.openLark.baseUrl).toBe('http://127.0.0.1:9091');
+      expect(loaded.config.openLark.accountIndex).toBe(1);
+      expect(loaded.token).toBe(secretToken);
 
       const redacted = redactConfig(loaded.config, loaded.token);
-      assert.equal(redacted.openLark.hasToken, true);
-      assert.ok(!JSON.stringify(redacted).includes(secretToken));
+      expect(redacted.openLark.hasToken).toBe(true);
+      expect(!JSON.stringify(redacted).includes(secretToken)).toBeTruthy();
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -92,19 +91,19 @@ describe('Config validation, 0600 token storage, and bounded atomic ID cache', (
       await cache.setMessageMapping(nsA, 'om_msg_1', { messageId: '7620761272321199999', feedId: '7620761272321100014' });
 
       const st = await fsp.stat(cache.filePath);
-      assert.equal(st.mode & 0o777, 0o600);
+      expect(st.mode & 0o777).toBe(0o600);
 
       // Re-instantiate fresh instance to verify durable disk persistence
       const reloaded = new PersistentIdCache(tmp, { maxChats: 10, maxMessages: 10 });
       const statsA = await reloaded.getStats(nsA);
-      assert.equal(statsA.chats, 10, 'LRU eviction must cap entries at maxChats');
-      assert.equal(statsA.messages, 1);
+      expect(statsA.chats, 'LRU eviction must cap entries at maxChats').toBe(10);
+      expect(statsA.messages).toBe(1);
 
       const chatB = await reloaded.getChatMapping(nsB, 'oc_chat_0');
-      assert.equal(chatB?.feedId, '9999999999999999999');
+      expect(chatB?.feedId).toBe('9999999999999999999');
 
       const msgA = await reloaded.getMessageMapping(nsA, 'om_msg_1');
-      assert.equal(msgA?.messageId, '7620761272321199999');
+      expect(msgA?.messageId).toBe('7620761272321199999');
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }

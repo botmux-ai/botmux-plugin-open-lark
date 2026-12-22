@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -67,20 +66,20 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
     try {
       // installed hook exits 0 cleanly and creates 0700 home
       const inst = await runNodeScript(prereqMjs, ['installed'], { BOTMUX_PLUGIN_HOME: tmp });
-      assert.equal(inst.exitCode, 0);
+      expect(inst.exitCode).toBe(0);
 
       // 1. Unconfigured -> ready: false with clear self-hosted notice (< 300 chars)
       const uncfg = await runNodeScript(prereqMjs, ['check'], { BOTMUX_PLUGIN_HOME: tmp });
-      assert.equal(uncfg.exitCode, 0);
+      expect(uncfg.exitCode).toBe(0);
       const uncfgJson = JSON.parse(uncfg.stdout) as { ready: boolean; reason: string; message: string };
-      assert.equal(uncfgJson.ready, false);
-      assert.equal(uncfgJson.reason, 'not_configured');
-      assert.ok(uncfgJson.message.includes('不附带 Open Lark 服务端'));
-      assert.ok(uncfgJson.message.length < 300, 'Botmux prerequisites requires message < 300 chars');
+      expect(uncfgJson.ready).toBe(false);
+      expect(uncfgJson.reason).toBe('not_configured');
+      expect(uncfgJson.message.includes('不附带 Open Lark 服务端')).toBeTruthy();
+      expect(uncfgJson.message.length < 300, 'Botmux prerequisites requires message < 300 chars').toBeTruthy();
 
       // Verify dist/prerequisites/index.js behaves identically
       const uncfgJs = await runNodeScript(prereqJs, ['check'], { BOTMUX_PLUGIN_HOME: tmp });
-      assert.equal(JSON.parse(uncfgJs.stdout).ready, false);
+      expect(JSON.parse(uncfgJs.stdout).ready).toBe(false);
 
       // 2. Auth expired (401)
       mock.authMode = 'expired';
@@ -90,16 +89,16 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
 
       const expired = await runNodeScript(prereqMjs, ['check'], { BOTMUX_PLUGIN_HOME: tmp });
       const expiredJson = JSON.parse(expired.stdout) as { ready: boolean; reason: string; message: string };
-      assert.equal(expiredJson.ready, false);
-      assert.equal(expiredJson.reason, 'auth_expired');
-      assert.ok(expiredJson.message.includes('不附带 Open Lark 服务端'));
-      assert.ok(!expired.stdout.includes(AGENT_TOKEN));
+      expect(expiredJson.ready).toBe(false);
+      expect(expiredJson.reason).toBe('auth_expired');
+      expect(expiredJson.message.includes('不附带 Open Lark 服务端')).toBeTruthy();
+      expect(!expired.stdout.includes(AGENT_TOKEN)).toBeTruthy();
 
       // 3. Ready
       mock.authMode = 'ok';
       const ready = await runNodeScript(prereqMjs, ['check'], { BOTMUX_PLUGIN_HOME: tmp });
       const readyJson = JSON.parse(ready.stdout) as { ready: boolean };
-      assert.equal(readyJson.ready, true);
+      expect(readyJson.ready).toBe(true);
     } finally {
       await mock.close();
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -141,23 +140,23 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
           service: { port: svc.port },
         },
       });
-      assert.equal(saveRes.ok, true);
-      assert.equal(saveRes.reloaded, true);
-      assert.ok(!JSON.stringify(saveRes).includes(AGENT_TOKEN), 'saveSettings must NEVER echo plaintext token');
+      expect(saveRes.ok).toBe(true);
+      expect(saveRes.reloaded).toBe(true);
+      expect(!JSON.stringify(saveRes).includes(AGENT_TOKEN), 'saveSettings must NEVER echo plaintext token').toBeTruthy();
 
       // Check 0600 permissions on private/agent.token
       const tokenPath = getAgentTokenPath(tmp);
       const tokenStat = await fsp.stat(tokenPath);
-      assert.equal(tokenStat.mode & 0o777, 0o600);
+      expect(tokenStat.mode & 0o777).toBe(0o600);
 
       // Check getSettings never echoes plaintext token and shows live authenticated user
       const got = await getSettings(api);
-      assert.equal(got.ok, true);
-      assert.equal(got.config.openLark.hasToken, true);
-      assert.ok(got.config.openLark.tokenHint);
-      assert.ok(!JSON.stringify(got).includes(AGENT_TOKEN), 'getSettings must NEVER echo plaintext token');
-      assert.equal(got.bridge?.ready, true);
-      assert.equal(got.bridge?.user?.name, 'Settings User');
+      expect(got.ok).toBe(true);
+      expect(got.config.openLark.hasToken).toBe(true);
+      expect(got.config.openLark.tokenHint).toBeTruthy();
+      expect(!JSON.stringify(got).includes(AGENT_TOKEN), 'getSettings must NEVER echo plaintext token').toBeTruthy();
+      expect(got.bridge?.ready).toBe(true);
+      expect(got.bridge?.user?.name).toBe('Settings User');
 
       // Origin-change exfiltration guard: testing new origin without supplying new token must fail closed
       const originGuard = await saveSettings(api, {
@@ -168,15 +167,15 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
           },
         },
       });
-      assert.equal(originGuard.ok, false);
-      assert.ok(typeof originGuard.error === 'string' && originGuard.error.includes('Token'));
+      expect(originGuard.ok).toBe(false);
+      expect(typeof originGuard.error === 'string' && originGuard.error.includes('Token')).toBeTruthy();
 
       // Clear token removes private/agent.token cleanly
       const cleared = await saveSettings(api, { action: 'clearToken' });
-      assert.equal(cleared.ok, true);
-      await assert.rejects(() => fsp.stat(tokenPath));
+      expect(cleared.ok).toBe(true);
+      await expect((() => fsp.stat(tokenPath))()).rejects.toThrow();
       const afterClear = await getSettings(api);
-      assert.equal(afterClear.config.openLark.hasToken, false);
+      expect(afterClear.config.openLark.hasToken).toBe(false);
     } finally {
       await svc.close();
       await mock.close();
@@ -206,39 +205,39 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
         { args: ['--base-url', mockUrl, '--token-from-env', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(typeof cfgOut, 'string');
-      assert.ok(!String(cfgOut).includes(AGENT_TOKEN));
-      assert.equal(JSON.parse(String(cfgOut)).ok, true);
+      expect(typeof cfgOut).toBe('string');
+      expect(!String(cfgOut).includes(AGENT_TOKEN)).toBeTruthy();
+      expect(JSON.parse(String(cfgOut)).ok).toBe(true);
 
       const statusOut = await cliCommands['open-lark:status'].run(
         { args: ['--json'], api: cliApi },
         cliApi,
       );
-      assert.ok(!String(statusOut).includes(AGENT_TOKEN));
-      assert.equal(JSON.parse(String(statusOut)).bridge.ready, true);
+      expect(!String(statusOut).includes(AGENT_TOKEN)).toBeTruthy();
+      expect(JSON.parse(String(statusOut)).bridge.ready).toBe(true);
 
       // MCP initialize + tools/list + tools/call
       const initRes = await handleJsonRpcMessage(
         { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
         { pluginHome: tmp },
       );
-      assert.equal((initRes?.result as { serverInfo: { name: string } }).serverInfo.name, '@botmux-ai/plugin-open-lark');
+      expect((initRes?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('@botmux-ai/plugin-open-lark');
 
       const listRes = await handleJsonRpcMessage(
         { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
         { pluginHome: tmp },
       );
       const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
-      assert.ok(tools.some(t => t.name === 'open_lark_status'));
-      assert.ok(tools.some(t => t.name === 'open_lark_send_message'));
+      expect(tools.some(t => t.name === 'open_lark_status')).toBeTruthy();
+      expect(tools.some(t => t.name === 'open_lark_send_message')).toBeTruthy();
 
       const callStatus = await handleJsonRpcMessage(
         { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open_lark_status', arguments: { fresh: true } } },
         { pluginHome: tmp },
       );
       const statusText = (callStatus?.result as { content: Array<{ text: string }> }).content[0]!.text;
-      assert.ok(!statusText.includes(AGENT_TOKEN));
-      assert.equal(JSON.parse(statusText).ready, true);
+      expect(!statusText.includes(AGENT_TOKEN)).toBeTruthy();
+      expect(JSON.parse(statusText).ready).toBe(true);
 
       const callSend = await handleJsonRpcMessage(
         {
@@ -253,9 +252,9 @@ describe('Prerequisites gate, 0600 settings persistence (zero token echo), CLI, 
         { pluginHome: tmp },
       );
       const sendText = (callSend?.result as { content: Array<{ text: string }> }).content[0]!.text;
-      assert.equal(JSON.parse(sendText).ok, true);
-      assert.equal(mock.sentMessages.length, 1);
-      assert.equal(mock.sentMessages[0]?.body.text, 'Sent via MCP tool');
+      expect(JSON.parse(sendText).ok).toBe(true);
+      expect(mock.sentMessages.length).toBe(1);
+      expect(mock.sentMessages[0]?.body.text).toBe('Sent via MCP tool');
     } finally {
       if (prevEnvToken === undefined) delete process.env.OPEN_LARK_AGENT_TOKEN;
       else process.env.OPEN_LARK_AGENT_TOKEN = prevEnvToken;

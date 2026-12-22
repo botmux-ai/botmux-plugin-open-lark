@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,9 +63,9 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(res.status, 403);
-      assert.equal(res.json.ok, false);
-      assert.equal(res.json.code, 'bridge_token_not_configured');
+      expect(res.status).toBe(403);
+      expect(res.json.ok).toBe(false);
+      expect(res.json.code).toBe('bridge_token_not_configured');
     } finally {
       await svcNoToken.close();
     }
@@ -84,7 +83,7 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         method: 'GET',
         path: '/botmux/im-user-bridge/status',
       });
-      assert.equal(noHeader.status, 401);
+      expect(noHeader.status).toBe(401);
 
       // Wrong Bearer token -> 401
       const wrongTok = await bridgeJsonCall({
@@ -94,7 +93,7 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         token: 'wrong-token-value',
         body: { chatId: 'oc_1', scope: 'chat', text: 'hi' },
       });
-      assert.equal(wrongTok.status, 401);
+      expect(wrongTok.status).toBe(401);
 
       // Missing X-Botmux-Plugin-Id -> 401
       const missingPluginId = await bridgeJsonCall({
@@ -104,8 +103,8 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         token: BRIDGE_TOKEN,
         pluginId: null,
       });
-      assert.equal(missingPluginId.status, 401);
-      assert.equal(missingPluginId.json.code, 'invalid_plugin_id');
+      expect(missingPluginId.status).toBe(401);
+      expect(missingPluginId.json.code).toBe('invalid_plugin_id');
 
       // Mismatched X-Botmux-Plugin-Id -> 401
       const wrongPluginId = await bridgeJsonCall({
@@ -115,8 +114,8 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         token: BRIDGE_TOKEN,
         pluginId: 'wrong-plugin',
       });
-      assert.equal(wrongPluginId.status, 401);
-      assert.equal(wrongPluginId.json.code, 'invalid_plugin_id');
+      expect(wrongPluginId.status).toBe(401);
+      expect(wrongPluginId.json.code).toBe('invalid_plugin_id');
 
       // Origin header -> 403
       const withOrigin = await bridgeJsonCall({
@@ -126,7 +125,7 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         token: BRIDGE_TOKEN,
         extraHeaders: { Origin: 'https://evil.example' },
       });
-      assert.equal(withOrigin.status, 403);
+      expect(withOrigin.status).toBe(403);
 
       // Bridge token MUST NOT unlock /api/status control routes
       const ctrlAttempt = await bridgeJsonCall({
@@ -135,7 +134,7 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/api/status',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(ctrlAttempt.status, 401);
+      expect(ctrlAttempt.status).toBe(401);
 
       // Valid Bearer token -> 200 not_configured
       const ok = await bridgeJsonCall({
@@ -144,10 +143,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(ok.status, 200);
-      assert.equal(ok.json.ok, true);
-      assert.equal(ok.json.ready, false);
-      assert.equal(ok.json.reason, 'not_configured');
+      expect(ok.status).toBe(200);
+      expect(ok.json.ok).toBe(true);
+      expect(ok.json.ready).toBe(false);
+      expect(ok.json.reason).toBe('not_configured');
     } finally {
       await svc.close();
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -178,11 +177,11 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status?fresh=1',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(s1.status, 200);
-      assert.equal(s1.json.platform, 'lark');
-      assert.equal(s1.json.ready, false);
-      assert.equal(s1.json.authenticated, false);
-      assert.equal(s1.json.reason, 'not_configured');
+      expect(s1.status).toBe(200);
+      expect(s1.json.platform).toBe('lark');
+      expect(s1.json.ready).toBe(false);
+      expect(s1.json.authenticated).toBe(false);
+      expect(s1.json.reason).toBe('not_configured');
 
       // 2. unreachable (point to a closed port)
       const closedCfg = createDefaultConfig();
@@ -195,11 +194,11 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status?fresh=1',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(s2.status, 200);
-      assert.equal(s2.json.ready, false);
-      assert.equal(s2.json.authenticated, false);
-      assert.equal(s2.json.reason, 'unreachable');
-      assert.ok(!s2.rawText.includes(AGENT_TOKEN), 'Agent token must NEVER appear in status response');
+      expect(s2.status).toBe(200);
+      expect(s2.json.ready).toBe(false);
+      expect(s2.json.authenticated).toBe(false);
+      expect(s2.json.reason).toBe('unreachable');
+      expect(!s2.rawText.includes(AGENT_TOKEN), 'Agent token must NEVER appear in status response').toBeTruthy();
 
       // 3. auth_expired (401 from Mock Open Lark)
       mock.authMode = 'expired';
@@ -214,11 +213,11 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status?fresh=1',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(s3.status, 200);
-      assert.equal(s3.json.ready, false);
-      assert.equal(s3.json.authenticated, false);
-      assert.equal(s3.json.reason, 'auth_expired');
-      assert.ok(!s3.rawText.includes(AGENT_TOKEN));
+      expect(s3.status).toBe(200);
+      expect(s3.json.ready).toBe(false);
+      expect(s3.json.authenticated).toBe(false);
+      expect(s3.json.reason).toBe('auth_expired');
+      expect(!s3.rawText.includes(AGENT_TOKEN)).toBeTruthy();
 
       // 4. ready & authenticated
       mock.authMode = 'ok';
@@ -229,28 +228,28 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
         path: '/botmux/im-user-bridge/status?fresh=1',
         token: BRIDGE_TOKEN,
       });
-      assert.equal(s4.status, 200);
-      assert.equal(s4.json.ok, true);
-      assert.equal(s4.json.platform, 'lark');
-      assert.equal(s4.json.ready, true);
-      assert.equal(s4.json.authenticated, true);
-      assert.equal(s4.json.reason, null);
-      assert.deepEqual(s4.json.user, {
+      expect(s4.status).toBe(200);
+      expect(s4.json.ok).toBe(true);
+      expect(s4.json.platform).toBe('lark');
+      expect(s4.json.ready).toBe(true);
+      expect(s4.json.authenticated).toBe(true);
+      expect(s4.json.reason).toBe(null);
+      expect(s4.json.user).toEqual({
         id: '70011223344',
         name: 'Integration User',
         userId: '70011223344',
         avatarUrl: 'https://example.invalid/integration-user.png',
       });
-      assert.deepEqual(s4.json.capabilities, ['status', 'send', 'react', 'inbound']);
-      assert.equal(typeof s4.json.detail, 'string');
-      assert.ok((s4.json.detail as string).length > 0);
-      assert.ok(!s4.rawText.includes(AGENT_TOKEN));
+      expect(s4.json.capabilities).toEqual(['status', 'send', 'react', 'inbound']);
+      expect(typeof s4.json.detail).toBe('string');
+      expect((s4.json.detail as string).length > 0).toBeTruthy();
+      expect(!s4.rawText.includes(AGENT_TOKEN)).toBeTruthy();
 
       // Verify X-Open-Lark-Account header was forwarded on both /capabilities and /me
       const capReq = mock.requests.find(r => r.pathname === '/agent/v1/capabilities');
       const meReq = mock.requests.find(r => r.pathname === '/agent/v1/me');
-      assert.equal(capReq?.headers['x-open-lark-account'], '2');
-      assert.equal(meReq?.headers['x-open-lark-account'], '2');
+      expect(capReq?.headers['x-open-lark-account']).toBe('2');
+      expect(meReq?.headers['x-open-lark-account']).toBe('2');
     } finally {
       await svc.close();
       await mock.close();
@@ -347,18 +346,18 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           clientRequestId: 'req-chat-001',
         },
       });
-      assert.equal(chatSend1.status, 200);
-      assert.equal(chatSend1.json.ok, true);
-      assert.equal(chatSend1.json.platform, 'lark');
-      assert.ok(typeof chatSend1.json.messageId === 'string' && chatSend1.json.messageId.length > 0);
-      assert.equal(typeof chatSend1.json.sentAt, 'number');
-      assert.ok((chatSend1.json.sentAt as number) > 0);
-      assert.equal(mock.sentMessages.length, 1);
-      assert.equal(mock.sentMessages[0]!.kind, 'chat');
-      assert.equal(mock.sentMessages[0]!.targetId, '7620761272321100754');
-      assert.equal(mock.sentMessages[0]!.body.text, '@ReviewBot Please check the build status');
-      assert.equal(mock.sentMessages[0]!.body.editorType, 'rich');
-      assert.deepEqual(mock.sentMessages[0]!.body.mentions, [
+      expect(chatSend1.status).toBe(200);
+      expect(chatSend1.json.ok).toBe(true);
+      expect(chatSend1.json.platform).toBe('lark');
+      expect(typeof chatSend1.json.messageId === 'string' && chatSend1.json.messageId.length > 0).toBeTruthy();
+      expect(typeof chatSend1.json.sentAt).toBe('number');
+      expect((chatSend1.json.sentAt as number) > 0).toBeTruthy();
+      expect(mock.sentMessages.length).toBe(1);
+      expect(mock.sentMessages[0]!.kind).toBe('chat');
+      expect(mock.sentMessages[0]!.targetId).toBe('7620761272321100754');
+      expect(mock.sentMessages[0]!.body.text).toBe('@ReviewBot Please check the build status');
+      expect(mock.sentMessages[0]!.body.editorType).toBe('rich');
+      expect(mock.sentMessages[0]!.body.mentions).toEqual([
         { userId: '7009998887776665551', name: 'ReviewBot' },
       ]);
 
@@ -377,10 +376,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           clientRequestId: 'req-chat-001',
         },
       });
-      assert.equal(chatSendReplay.status, 200);
-      assert.equal(chatSendReplay.json.messageId, chatSend1.json.messageId);
-      assert.equal(chatSendReplay.json.deduplicated, true);
-      assert.equal(mock.sentMessages.length, 1, 'Replay must NOT produce a duplicate Open Lark POST');
+      expect(chatSendReplay.status).toBe(200);
+      expect(chatSendReplay.json.messageId).toBe(chatSend1.json.messageId);
+      expect(chatSendReplay.json.deduplicated).toBe(true);
+      expect(mock.sentMessages.length, 'Replay must NOT produce a duplicate Open Lark POST').toBe(1);
 
       // 3. Concurrent in-flight duplicate clientRequestId -> coalesced to 1 upstream POST
       const [concA, concB] = await Promise.all([
@@ -411,16 +410,16 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           },
         }),
       ]);
-      assert.equal(concA.status, 200);
-      assert.equal(concB.status, 200);
-      assert.equal(concA.json.messageId, concB.json.messageId);
-      assert.equal(mock.sentMessages.length, 2, 'Concurrent duplicates must coalesce into one POST');
+      expect(concA.status).toBe(200);
+      expect(concB.status).toBe(200);
+      expect(concA.json.messageId).toBe(concB.json.messageId);
+      expect(mock.sentMessages.length, 'Concurrent duplicates must coalesce into one POST').toBe(2);
 
       // Verify oc_ -> feedId cache prevented redundant /open-chat/ calls!
       const openChatCalls = mock.requests.filter(r =>
         r.pathname.startsWith('/agent/v1/conversations/open-chat/oc_group_review_01'),
       );
-      assert.equal(openChatCalls.length, 1, 'oc_ -> feedId should be cached after first lookup');
+      expect(openChatCalls.length, 'oc_ -> feedId should be cached after first lookup').toBe(1);
 
       // 4. Thread reply: resolves om_root_01 via multi-page anchor scan & caches om_ -> rootId
       mock.resetRequests();
@@ -444,33 +443,26 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           clientRequestId: 'req-thread-001',
         },
       });
-      assert.equal(threadReply1.status, 200);
-      assert.equal(threadReply1.json.ok, true);
+      expect(threadReply1.status).toBe(200);
+      expect(threadReply1.json.ok).toBe(true);
 
       const lastSent = mock.sentMessages[mock.sentMessages.length - 1]!;
-      assert.equal(lastSent.kind, 'thread');
-      assert.equal(lastSent.targetId, '7620761272321100101');
-      assert.equal(lastSent.body.replyMode, 'thread');
-      assert.equal(lastSent.body.editorType, 'rich');
-      assert.equal(lastSent.body.text, '@ReviewBot Looks good to me!');
-      assert.deepEqual(lastSent.body.mentions, [
+      expect(lastSent.kind).toBe('thread');
+      expect(lastSent.targetId).toBe('7620761272321100101');
+      expect(lastSent.body.replyMode).toBe('thread');
+      expect(lastSent.body.editorType).toBe('rich');
+      expect(lastSent.body.text).toBe('@ReviewBot Looks good to me!');
+      expect(lastSent.body.mentions).toEqual([
         { userId: '7009998887776665551', name: 'ReviewBot' },
       ]);
 
       // Verify ZERO mark-read requests were ever made (only allowlisted read-only GET + reply POST) and members cache was reused
       for (const req of mock.requests) {
-        assert.ok(
-          (req.method === 'GET' && req.pathname.startsWith('/agent/v1/messages/open-message/')) ||
+        expect((req.method === 'GET' && req.pathname.startsWith('/agent/v1/messages/open-message/')) ||
             (req.method === 'GET' && req.pathname === '/agent/v1/conversations/7620761272321100754/messages') ||
-            (req.method === 'POST' && req.pathname === '/agent/v1/messages/7620761272321100101/replies'),
-          `Unexpected Open Lark request during thread reply (must never call mark-read/ack): ${req.method} ${req.pathname}`,
-        );
+            (req.method === 'POST' && req.pathname === '/agent/v1/messages/7620761272321100101/replies'), `Unexpected Open Lark request during thread reply (must never call mark-read/ack): ${req.method} ${req.pathname}`).toBeTruthy();
       }
-      assert.equal(
-        mock.requests.filter(r => r.pathname.endsWith('/members')).length,
-        0,
-        'Cached conversation members must be reused on subsequent sends',
-      );
+      expect(mock.requests.filter(r => r.pathname.endsWith('/members')).length, 'Cached conversation members must be reused on subsequent sends').toBe(0);
 
       // 5. Second reply to same om_thread_root_01 hits persistent om_->messageId cache (ZERO /messages scan!)
       mock.resetRequests();
@@ -487,12 +479,8 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           text: 'Follow-up in cached thread',
         },
       });
-      assert.equal(threadReply2.status, 200);
-      assert.equal(
-        mock.requests.filter(r => r.method === 'GET' && r.pathname.endsWith('/messages')).length,
-        0,
-        'Second reply to cached om_thread_root_01 must hit cache with zero message listing calls',
-      );
+      expect(threadReply2.status).toBe(200);
+      expect(mock.requests.filter(r => r.method === 'GET' && r.pathname.endsWith('/messages')).length, 'Second reply to cached om_thread_root_01 must hit cache with zero message listing calls').toBe(0);
 
       // 6. Unmatched thread root -> 404 thread_root_not_found, NEVER posts to top-level chat!
       const sentBeforeFail = mock.sentMessages.length;
@@ -514,14 +502,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           text: 'Must NOT land in top-level chat!',
         },
       });
-      assert.equal(missingThread.status, 404);
-      assert.equal(missingThread.json.ok, false);
-      assert.equal(missingThread.json.code, 'thread_root_not_found');
-      assert.equal(
-        mock.sentMessages.length,
-        sentBeforeFail,
-        'Failed thread resolution must NEVER fall back to posting to top-level chat',
-      );
+      expect(missingThread.status).toBe(404);
+      expect(missingThread.json.ok).toBe(false);
+      expect(missingThread.json.code).toBe('thread_root_not_found');
+      expect(mock.sentMessages.length, 'Failed thread resolution must NEVER fall back to posting to top-level chat').toBe(sentBeforeFail);
 
       // 7. P2P direct chat skips @Bot prefix even when mentionBot.enabled === true
       const p2pSend = await bridgeJsonCall({
@@ -537,11 +521,11 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           mentionBot: { enabled: true, botName: 'ReviewBot' },
         },
       });
-      assert.equal(p2pSend.status, 200);
+      expect(p2pSend.status).toBe(200);
       const p2pSent = mock.sentMessages[mock.sentMessages.length - 1]!;
-      assert.equal(p2pSent.targetId, '7620761272321100999');
-      assert.equal(p2pSent.body.text, 'Direct message without at-prefix');
-      assert.deepEqual(p2pSent.body.mentions, []);
+      expect(p2pSent.targetId).toBe('7620761272321100999');
+      expect(p2pSent.body.text).toBe('Direct message without at-prefix');
+      expect(p2pSent.body.mentions).toEqual([]);
 
       // 8. React endpoint using cached om_thread_root_01
       const reactOk = await bridgeJsonCall({
@@ -556,10 +540,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           emoji: 'THUMBSUP',
         },
       });
-      assert.equal(reactOk.status, 200);
-      assert.equal(reactOk.json.ok, true);
-      assert.equal(reactOk.json.messageId, '7620761272321100101');
-      assert.deepEqual(mock.reactions[0], {
+      expect(reactOk.status).toBe(200);
+      expect(reactOk.json.ok).toBe(true);
+      expect(reactOk.json.messageId).toBe('7620761272321100101');
+      expect(mock.reactions[0]).toEqual({
         action: 'add',
         messageId: '7620761272321100101',
         emoji: 'THUMBSUP',
@@ -578,9 +562,9 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           emoji: 'OK',
         },
       });
-      assert.equal(reactMiss.status, 404);
-      assert.equal(reactMiss.json.ok, false);
-      assert.equal(reactMiss.json.code, 'message_not_found');
+      expect(reactMiss.status).toBe(404);
+      expect(reactMiss.json.ok).toBe(false);
+      expect(reactMiss.json.code).toBe('message_not_found');
     } finally {
       await svc.close();
       await mock.close();
@@ -633,14 +617,10 @@ describe('imUserBridge v1 end-to-end HTTP integration against Mock Open Lark Ser
           text: 'Direct lookup reply',
         },
       });
-      assert.equal(res.status, 200);
-      assert.equal(mock.sentMessages[0]?.kind, 'thread');
-      assert.equal(mock.sentMessages[0]?.targetId, '7620761272321100888');
-      assert.equal(
-        mock.requests.filter(r => r.pathname.endsWith('/messages')).length,
-        0,
-        'Direct open-message lookup should avoid scanning conversation messages',
-      );
+      expect(res.status).toBe(200);
+      expect(mock.sentMessages[0]?.kind).toBe('thread');
+      expect(mock.sentMessages[0]?.targetId).toBe('7620761272321100888');
+      expect(mock.requests.filter(r => r.pathname.endsWith('/messages')).length, 'Direct open-message lookup should avoid scanning conversation messages').toBe(0);
     } finally {
       await svc.close();
       await mock.close();

@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import {
   findBestAnchorMatch,
   isOpenLarkProviderMessageId,
@@ -38,7 +37,7 @@ describe('Open Lark anchor matching engine', () => {
       openMessageId: 'om_exact_target_3',
       anchor: { createTimeMs: baseTime + 50_000, senderName: 'Other', textSnippet: 'unrelated' },
     });
-    assert.equal(matched?.messageId, '7620761272321100003');
+    expect(matched?.messageId).toBe('7620761272321100003');
   });
 
   it('matches accurately by createTimeMs + senderName + truncated textSnippet (stripping @mention and ellipsis)', () => {
@@ -50,7 +49,7 @@ describe('Open Lark anchor matching engine', () => {
         textSnippet: 'please review PR #42 for the bridge...',
       },
     });
-    assert.equal(matched?.messageId, '7620761272321100002');
+    expect(matched?.messageId).toBe('7620761272321100002');
   });
 
   it('rejects candidates outside the timestamp tolerance window (fail-closed)', () => {
@@ -62,7 +61,7 @@ describe('Open Lark anchor matching engine', () => {
         textSnippet: 'Earlier message outside window',
       },
     });
-    assert.equal(matched, null);
+    expect(matched).toBe(null);
   });
 
   it('fails closed on ambiguous identical candidates inside the same time window', () => {
@@ -87,29 +86,29 @@ describe('Open Lark anchor matching engine', () => {
         textSnippet: 'ok',
       },
     });
-    assert.equal(matched, null);
+    expect(matched).toBe(null);
   });
 
   it('never matches on senderName alone when both timestamp and text are missing', () => {
     const matched = findBestAnchorMatch(sampleMessages, {
       anchor: { senderName: 'Bob' },
     });
-    assert.equal(matched, null);
+    expect(matched).toBe(null);
   });
 
   it('passes numeric provider message IDs through without treating them as om_ IDs', () => {
-    assert.equal(isOpenLarkProviderMessageId('7620761272321100001'), true);
-    assert.equal(isOpenLarkProviderMessageId('om_7620761272321100001'), false);
-    assert.equal(isOpenLarkProviderMessageId('123abc'), false);
-    assert.equal(isOpenLarkProviderMessageId(' 123'), false);
+    expect(isOpenLarkProviderMessageId('7620761272321100001')).toBe(true);
+    expect(isOpenLarkProviderMessageId('om_7620761272321100001')).toBe(false);
+    expect(isOpenLarkProviderMessageId('123abc')).toBe(false);
+    expect(isOpenLarkProviderMessageId(' 123')).toBe(false);
   });
 
   it('normalizes second-precision timestamps to milliseconds and stops scanning older pages', () => {
-    assert.equal(normalizeAnchorTimeMs({ createTimeMs: 1764500000 }), 1764500000000);
+    expect(normalizeAnchorTimeMs({ createTimeMs: 1764500000 })).toBe(1764500000000);
     const oldPage: OpenLarkMessageItem[] = [
       { messageId: '1', createTimeMs: baseTime - 20 * 60_000, text: 'very old' },
     ];
-    assert.equal(isPageOlderThanAnchor(oldPage, { createTimeMs: baseTime }), true);
-    assert.equal(isPageOlderThanAnchor(sampleMessages, { createTimeMs: baseTime }), false);
+    expect(isPageOlderThanAnchor(oldPage, { createTimeMs: baseTime })).toBe(true);
+    expect(isPageOlderThanAnchor(sampleMessages, { createTimeMs: baseTime })).toBe(false);
   });
 });

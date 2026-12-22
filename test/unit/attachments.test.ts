@@ -1,5 +1,5 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
+import { expectThrowsError } from '../helpers/expect-error.ts';
 import { BridgeProtocolError } from '../../src/bridge/errors.ts';
 import { validateImUserBridgeAttachments } from '../../src/bridge/attachments.ts';
 import {
@@ -26,13 +26,12 @@ function expectProtocolError(
   status: number,
   code: string,
 ): void {
-  assert.throws(fn, (err: unknown) => {
-    assert.ok(err instanceof BridgeProtocolError);
-    assert.equal(err.status, status);
-    assert.equal(err.code, code);
-    assert.ok(!err.message.includes('AAEC'));
-    return true;
-  });
+  const err = expectThrowsError(fn);
+  expect(err).toBeInstanceOf(BridgeProtocolError);
+  const protocolErr = err as BridgeProtocolError;
+  expect(protocolErr.status).toBe(status);
+  expect(protocolErr.code).toBe(code);
+  expect(protocolErr.message.includes('AAEC')).toBe(false);
 }
 
 describe('imUserBridge attachment validation', () => {
@@ -46,10 +45,10 @@ describe('imUserBridge attachment validation', () => {
         dataBase64: Buffer.from('plain text').toString('base64'),
       }),
     ]);
-    assert.equal(valid.length, 2);
-    assert.deepEqual(valid[0]?.bytes, Buffer.from([0, 1, 2, 253, 254, 255]));
-    assert.equal(valid[1]?.bytes.toString('utf8'), 'plain text');
-    assert.deepEqual(IM_USER_BRIDGE_FEATURES, {
+    expect(valid.length).toBe(2);
+    expect(valid[0]?.bytes).toEqual(Buffer.from([0, 1, 2, 253, 254, 255]));
+    expect(valid[1]?.bytes.toString('utf8')).toBe('plain text');
+    expect(IM_USER_BRIDGE_FEATURES).toEqual({
       image: true,
       file: true,
       quote: true,
@@ -69,7 +68,7 @@ describe('imUserBridge attachment validation', () => {
         media: '/botmux/im-user-bridge/media',
       },
     });
-    assert.equal(IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES, 25 * 1024 * 1024);
+    expect(IM_USER_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES).toBe(25 * 1024 * 1024);
   });
 
   it('rejects unsafe kinds, filenames, MIME values, non-canonical base64, dimensions, and size mismatches', () => {
@@ -123,8 +122,8 @@ describe('imUserBridge attachment validation', () => {
       attachment({ inlineId: uuid }),
       attachment({ inlineId: secondUuid }),
     ]);
-    assert.equal(valid[0]?.inlineId, uuid);
-    assert.equal(valid[1]?.inlineId, secondUuid);
+    expect(valid[0]?.inlineId).toBe(uuid);
+    expect(valid[1]?.inlineId).toBe(secondUuid);
     for (const inlineId of [
       'short',
       'safe_image-001',

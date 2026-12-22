@@ -254,17 +254,21 @@ The send tool also accepts `replyToMessageId` / `replyToAnchor` and attachments 
 
 ## Development & Testing
 
+Requires [Bun](https://bun.sh) 1.5.0 (the repo pins `packageManager`); Node 22+ and npm are also needed for the tarball packaging test (`npm pack`/`npm install`) and the Node runtime/MCP probes.
+
 ```bash
-npm install --registry=https://registry.npmjs.org/
-npm test
+bun install --frozen-lockfile
+bun run test
 ```
 
-`npm test` runs:
-1. `npm run typecheck` (`tsc --noEmit`)
-2. `npm run build` (esbuild self-contained ESM bundles + atomic `dist/` swap)
-3. `npm run validate` (manifest, exact built `status.features`, `dist/` layout, standalone copy, market entry, zero runtime deps)
-4. `npm run test:unit` (anchor matching, strict attachment/base64/inline-ID limits, emoji/member wire fixtures, mention/emoji text filtering, `timingSafeEqual` auth, `0600` storage, cache LRU, dashboard helpers)
-5. `npm run test:integration` (strict Mock Open Lark end-to-end coverage for 684-entry emoji catalogs, member list/search, fail-closed media proxying, inline rich/Markdown/Post sending, attachments, binary files, chat/thread quote routing, reaction add/remove, real position pagination, deep read-only search, all 35 MCP tools, redaction/truncation, packaging, and legacy v1 manifest compatibility)
+`bun run test` runs:
+1. `bun run typecheck` (`bun check`)
+2. `bun run build` (Bun native `Bun.build` self-contained ESM bundles + atomic `dist/` swap)
+3. `bun run validate` (manifest, exact built `status.features`, `dist/` layout, standalone copy, market entry, zero runtime deps)
+4. `bun run test:unit` (anchor matching, strict attachment/base64/inline-ID limits, emoji/member wire fixtures, mention/emoji text filtering, `timingSafeEqual` auth, `0600` storage, cache LRU, dashboard helpers)
+5. `bun run test:integration` (strict Mock Open Lark end-to-end coverage for 684-entry emoji catalogs, member list/search, fail-closed media proxying, inline rich/Markdown/Post sending, attachments, binary files, chat/thread quote routing, reaction add/remove, real position pagination, deep read-only search, all 35 MCP tools, redaction/truncation, packaging, and legacy v1 manifest compatibility). The packaging suite also runs the standalone `dist/` and the MCP stdio `initialize`/`tools/list` handshake under both Bun and Node.
+
+The MCP descriptor in `dist/mcp/index.json` keeps `command: ["node", "./mcp/server.js"]`; the bundled `dist/mcp/server.js` is verified to start and complete the stdio handshake under both `node` and `bun`.
 
 ---
 

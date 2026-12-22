@@ -1,6 +1,5 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { describe, it, expect } from 'bun:test';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,6 +40,37 @@ function runCmd(
   });
 }
 
+function runCmdWithStdin(
+  bin: string,
+  args: string[],
+  input: string,
+  opts: { cwd: string; timeoutMs?: number },
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise(resolvePromise => {
+    const child = spawn(bin, args, { cwd: opts.cwd, env: process.env });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+    }, opts.timeoutMs ?? 30_000);
+    child.stdout?.on('data', chunk => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', chunk => {
+      stderr += String(chunk);
+    });
+    child.on('error', err => {
+      clearTimeout(timer);
+      resolvePromise({ exitCode: 1, stdout, stderr: stderr + String(err) });
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      resolvePromise({ exitCode: code ?? 1, stdout, stderr });
+    });
+    child.stdin?.end(input);
+  });
+}
+
 describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun runtime compatibility', () => {
   it('packs via npm pack, installs with --ignore-scripts into a clean temp dir, and runs standalone dist/ under both Node and Bun', async () => {
     const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-ol-pack-test-'));
@@ -48,15 +78,16 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
       const packRes = await runCmd('npm', ['pack', '--pack-destination', tmp, '--json'], {
         cwd: rootDir,
       });
-      assert.equal(packRes.exitCode, 0, `npm pack failed: ${packRes.stderr}`);
+      expect(packRes.exitCode, `npm pack failed: ${packRes.stderr}`).toBe(0);
       const packInfo = JSON.parse(packRes.stdout) as Array<{ filename: string }>;
       const tgzName = packInfo[0]?.filename;
-      assert.ok(tgzName, 'npm pack must emit a tarball filename');
+      expect(tgzName, 'npm pack must emit a tarball filename').toBeTruthy();
+      if (!tgzName) throw new Error('npm pack did not emit a tarball filename');
       const tgzPath = join(tmp, tgzName);
 
       // Verify tarball contains package/package.json and full package/dist/ layout
       const tarList = await runCmd('tar', ['-tzf', tgzPath], { cwd: tmp });
-      assert.equal(tarList.exitCode, 0, `tar -tzf failed: ${tarList.stderr}`);
+      expect(tarList.exitCode, `tar -tzf failed: ${tarList.stderr}`).toBe(0);
       const tarEntries = tarList.stdout.split(/\r?\n/).filter(Boolean);
       for (const expectedEntry of [
         'package/package.json',
@@ -74,16 +105,13 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
         'package/dist/mcp/server.js',
         'package/dist/skills/open-lark/SKILL.md',
       ]) {
-        assert.ok(
-          tarEntries.includes(expectedEntry),
-          `Packed tarball must contain ${expectedEntry}`,
-        );
+        expect(tarEntries.includes(expectedEntry), `Packed tarball must contain ${expectedEntry}`).toBeTruthy();
       }
 
       // Verify SRI sha512 format matches Botmux GitHub Release integrity contract
       const tgzBytes = await fsp.readFile(tgzPath);
       const sri = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`;
-      assert.match(sri, /^sha512-[A-Za-z0-9+/]{86}==$/);
+      expect(sri).toMatch(/^sha512-[A-Za-z0-9+/]{86}==$/);
 
       // Install cleanly with --ignore-scripts --omit=dev
       const installDir = join(tmp, 'install-target');
@@ -98,7 +126,7 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
         ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', tgzPath],
         { cwd: installDir },
       );
-      assert.equal(instRes.exitCode, 0, `npm install tarball failed: ${instRes.stderr}`);
+      expect(instRes.exitCode, `npm install tarball failed: ${instRes.stderr}`).toBe(0);
 
       // Copy ONLY dist/ to an isolated dir (exact simulation of ~/.botmux/plugins/open-lark/dist/)
       const installedPkgDir = join(installDir, 'node_modules', '@botmux-ai', 'plugin-open-lark');
@@ -106,34 +134,30 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
       await fsp.cp(join(installedPkgDir, 'dist'), isolatedDist, { recursive: true });
 
       const topPkgs = await fsp.readdir(join(installDir, 'node_modules'));
-      assert.deepEqual(
-        topPkgs.filter(p => !p.startsWith('.')),
-        ['@botmux-ai'],
-        'Installed tarball must pull ZERO runtime dependencies',
-      );
+      expect(topPkgs.filter(p => !p.startsWith('.')), 'Installed tarball must pull ZERO runtime dependencies').toEqual(['@botmux-ai']);
 
       // Verify standalone dist imports and executes under Node
       const svcMod = await import(pathToFileURL(join(isolatedDist, 'service', 'index.js')).href);
-      assert.equal(svcMod.default().mode, 'auto');
+      expect(svcMod.default().mode).toBe('auto');
 
       const settingsMod = await import(pathToFileURL(join(isolatedDist, 'server', 'settings.js')).href);
-      assert.equal(typeof settingsMod.getSettings, 'function');
-      assert.equal(typeof settingsMod.saveSettings, 'function');
+      expect(typeof settingsMod.getSettings).toBe('function');
+      expect(typeof settingsMod.saveSettings).toBe('function');
 
       const cliMod = await import(pathToFileURL(join(isolatedDist, 'cli', 'index.js')).href);
       const statusOut = await cliMod.default['open-lark:status'].run(
         { args: ['--json'], api: { config: { path: join(tmp, 'fake-home', 'config.json') } } },
         { config: { path: join(tmp, 'fake-home', 'config.json') } },
       );
-      assert.equal(JSON.parse(String(statusOut)).bridge.reason, 'not_configured');
+      expect(JSON.parse(String(statusOut)).bridge.reason).toBe('not_configured');
 
       const prereqCheck = await runCmd(
         process.execPath,
         [join(isolatedDist, 'prerequisites', 'index.mjs'), 'check'],
         { cwd: isolatedDist, env: { ...process.env, BOTMUX_PLUGIN_HOME: join(tmp, 'fake-home') } },
       );
-      assert.equal(prereqCheck.exitCode, 0);
-      assert.equal(JSON.parse(prereqCheck.stdout).reason, 'not_configured');
+      expect(prereqCheck.exitCode).toBe(0);
+      expect(JSON.parse(prereqCheck.stdout).reason).toBe('not_configured');
 
       // Verify standalone dist ALSO runs cleanly under Bun (when bun is installed)
       const bunCheck = await runCmd('bun', ['--version'], { cwd: tmp });
@@ -155,8 +179,61 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
           ],
           { cwd: tmp },
         );
-        assert.equal(bunProbe.exitCode, 0, `Bun runtime check failed: ${bunProbe.stderr}`);
-        assert.ok(bunProbe.stdout.includes('BUN_OK'));
+        expect(bunProbe.exitCode, `Bun runtime check failed: ${bunProbe.stderr}`).toBe(0);
+        expect(bunProbe.stdout.includes('BUN_OK')).toBeTruthy();
+      }
+
+      // Explicit Node probe: the in-process imports above run under the bun:test
+      // runner, so verify the standalone bundle also executes under Node 22+.
+      const nodeCheck = await runCmd('node', ['--version'], { cwd: tmp });
+      if (nodeCheck.exitCode === 0) {
+        const nodeProbe = await runCmd(
+          'node',
+          [
+            '--input-type=module',
+            '-e',
+            [
+              `const svc = (await import(${JSON.stringify(join(isolatedDist, 'service', 'index.js'))})).default();`,
+              `const settings = await import(${JSON.stringify(join(isolatedDist, 'server', 'settings.js'))});`,
+              `const cli = (await import(${JSON.stringify(join(isolatedDist, 'cli', 'index.js'))})).default;`,
+              `const prereq = await import(${JSON.stringify(join(isolatedDist, 'prerequisites', 'index.mjs'))});`,
+              `const st = JSON.parse(await cli['open-lark:status'].run({ args: ['--json'] }, { config: { path: ${JSON.stringify(join(tmp, 'node-home', 'config.json'))} } }));`,
+              `const pr = await prereq.checkPrerequisites({ pluginHome: ${JSON.stringify(join(tmp, 'node-home'))} });`,
+              `if (svc.mode !== 'auto' || typeof settings.getSettings !== 'function' || st.bridge.reason !== 'not_configured' || pr.ready !== false) process.exit(2);`,
+              `console.log('NODE_OK');`,
+            ].join(' '),
+          ],
+          { cwd: tmp },
+        );
+        expect(nodeProbe.exitCode, `Node runtime check failed: ${nodeProbe.stderr}`).toBe(0);
+        expect(nodeProbe.stdout.includes('NODE_OK')).toBeTruthy();
+      }
+
+      // MCP stdio server must complete initialize + tools/list under BOTH Bun and
+      // Node (dist/mcp/index.json advertises the node command; Bun must also run it).
+      const mcpInit = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'pack-test', version: '1.0' } },
+      });
+      const mcpList = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      const mcpInput = `${mcpInit}\n${mcpList}\n`;
+      for (const [runtime, bin] of [
+        ['bun', 'bun'],
+        ['node', 'node'],
+      ] as const) {
+        const versionCheck = await runCmd(bin, ['--version'], { cwd: tmp });
+        if (versionCheck.exitCode !== 0) continue;
+        const mcpProbe = await runCmdWithStdin(bin, [join(isolatedDist, 'mcp', 'server.js')], mcpInput, {
+          cwd: tmp,
+        });
+        expect(mcpProbe.exitCode, `${runtime} MCP handshake failed: ${mcpProbe.stderr}`).toBe(0);
+        const lines = mcpProbe.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+        const init = lines.find((m: { id?: number }) => m.id === 1);
+        const list = lines.find((m: { id?: number }) => m.id === 2);
+        expect(init?.result?.serverInfo?.name).toBe('@botmux-ai/plugin-open-lark');
+        expect(Array.isArray(list?.result?.tools) && list.result.tools.length >= 6).toBe(true);
       }
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -167,32 +244,43 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
     const workflowPath = join(rootDir, '.github', 'workflows', 'publish.yml');
     const yml = await fsp.readFile(workflowPath, 'utf8');
 
-    assert.match(yml, /tags:\s*\n\s*-\s*['"]v\*['"]/);
-    assert.match(yml, /^permissions:\s*\{\}/m);
+    expect(yml).toMatch(/tags:\s*\n\s*-\s*['"]v\*['"]/);
+    expect(yml).toMatch(/^permissions:\s*\{\}/m);
 
     const releaseStart = yml.indexOf('\n  release-github:');
     const npmStart = yml.indexOf('\n  publish-npm:');
-    assert.ok(releaseStart > 0 && npmStart > releaseStart);
+    expect(releaseStart > 0 && npmStart > releaseStart).toBeTruthy();
 
     const releaseSection = yml.slice(releaseStart, npmStart);
     const npmSection = yml.slice(npmStart);
 
-    assert.ok(!/^\s+needs:/m.test(releaseSection));
-    assert.ok(!/^\s+needs:/m.test(npmSection));
-    assert.ok(releaseSection.includes('createHash("sha512")'));
-    assert.ok(releaseSection.includes('.sha512'));
-    assert.ok(releaseSection.includes('gh release create "${GITHUB_REF_NAME}"'));
-    assert.ok(npmSection.includes('npm install -g npm@^11.5.1'));
-    assert.ok(npmSection.includes('npm publish --access public --provenance'));
+    expect(!/^\s+needs:/m.test(releaseSection)).toBeTruthy();
+    expect(!/^\s+needs:/m.test(npmSection)).toBeTruthy();
+    expect(releaseSection.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(releaseSection.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(releaseSection.includes('bun run test')).toBeTruthy();
+    expect(releaseSection.includes('npm pack')).toBeTruthy();
+    expect(releaseSection.includes('createHash("sha512")')).toBeTruthy();
+    expect(releaseSection.includes('.sha512')).toBeTruthy();
+    expect(releaseSection.includes('gh release create "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(npmSection.includes('npm install -g npm@^11.5.1')).toBeTruthy();
+    expect(npmSection.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(npmSection.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(npmSection.includes('bun run test')).toBeTruthy();
+    expect(npmSection.includes('npm publish --access public --provenance')).toBeTruthy();
+
+    // ci.yml must use Bun 1.5.0 native install/test while retaining Node for the
+    // npm-pack tarball self-containment probe.
+    const ciYml = await fsp.readFile(join(rootDir, '.github', 'workflows', 'ci.yml'), 'utf8');
+    expect(ciYml.includes('oven-sh/setup-bun@v2')).toBeTruthy();
+    expect(ciYml.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(ciYml.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(ciYml.includes('bun run test')).toBeTruthy();
 
     const readme = await fsp.readFile(join(rootDir, 'README.md'), 'utf8');
     const gatedMatches = readme.match(
       /test -n "\$\{EXPECTED\}" \\\n\s+&& test "\$\{ACTUAL\}" = "\$\{EXPECTED\}" \\\n\s+&& botmux plugin install "\.\/botmux-ai-plugin-open-lark-\$\{VERSION\}\.tgz"/g,
     );
-    assert.equal(
-      gatedMatches?.length,
-      2,
-      'Both EN and ZH README GitHub Release snippets must fail-closed gate install after SRI check',
-    );
+    expect(gatedMatches?.length, 'Both EN and ZH README GitHub Release snippets must fail-closed gate install after SRI check').toBe(2);
   });
 });
