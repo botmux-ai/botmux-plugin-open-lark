@@ -1,5 +1,4 @@
-import { afterEach, describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { afterEach, describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -145,10 +144,10 @@ describe('imUserBridge generic read-only inbound polling', () => {
       method: 'GET',
       path: '/botmux/im-user-bridge/status?fresh=1',
     });
-    assert.equal(status.status, 200);
-    assert.deepEqual(status.json.capabilities, ['status', 'send', 'react', 'inbound']);
-    assert.equal((status.json.features as Record<string, unknown>).inboundPoll, true);
-    assert.deepEqual(status.json.user, {
+    expect(status.status).toBe(200);
+    expect(status.json.capabilities).toEqual(['status', 'send', 'react', 'inbound']);
+    expect((status.json.features as Record<string, unknown>).inboundPoll).toBe(true);
+    expect(status.json.user).toEqual({
       id: SELF_ID,
       name: 'Self User',
       userId: SELF_ID,
@@ -162,9 +161,9 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: '/botmux/im-user-bridge/status',
       body: { platform: 'lark' },
     });
-    assert.equal(statusPost.status, 200);
-    assert.deepEqual(statusPost.json.capabilities, ['status', 'send', 'react', 'inbound']);
-    assert.equal((statusPost.json.features as Record<string, unknown>).inboundPoll, true);
+    expect(statusPost.status).toBe(200);
+    expect(statusPost.json.capabilities).toEqual(['status', 'send', 'react', 'inbound']);
+    expect((statusPost.json.features as Record<string, unknown>).inboundPoll).toBe(true);
 
     const unauthenticated = await bridgeCall({
       port: ctx.service.port,
@@ -173,8 +172,8 @@ describe('imUserBridge generic read-only inbound polling', () => {
       token: '',
       body: { platform: 'lark', since: 'now', waitSec: 0 },
     });
-    assert.equal(unauthenticated.status, 401);
-    assert.equal(ctx.mock.requests.some(request => request.pathname === '/agent/v1/changes'), false);
+    expect(unauthenticated.status).toBe(401);
+    expect(ctx.mock.requests.some(request => request.pathname === '/agent/v1/changes')).toBe(false);
 
     ctx.mock.changeBatches.push({
       cursor: 'must-not-replay',
@@ -186,13 +185,13 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', sessionId: 'session-cold', since: 'now', waitSec: 99, limit: 0 },
     });
-    assert.equal(cold.status, 200, cold.rawText);
-    assert.equal(cold.json.ok, true);
-    assert.equal(cold.json.cursor, 'cursor-cold');
-    assert.equal(cold.json.more, false);
-    assert.deepEqual(cold.json.events, []);
-    assert.deepEqual(cold.json.messages, []);
-    assert.deepEqual(cold.json.self, {
+    expect(cold.status, cold.rawText).toBe(200);
+    expect(cold.json.ok).toBe(true);
+    expect(cold.json.cursor).toBe('cursor-cold');
+    expect(cold.json.more).toBe(false);
+    expect(cold.json.events).toEqual([]);
+    expect(cold.json.messages).toEqual([]);
+    expect(cold.json.self).toEqual({
       id: SELF_ID,
       userId: SELF_ID,
       openId: 'ou_self_inbound',
@@ -200,18 +199,18 @@ describe('imUserBridge generic read-only inbound polling', () => {
       name: 'Self User',
       email: 'self@example.invalid',
     });
-    assert.equal(ctx.mock.changeBatches.length, 1, 'Cold start must not consume/replay queued history');
+    expect(ctx.mock.changeBatches.length, 'Cold start must not consume/replay queued history').toBe(1);
     const changesRequest = ctx.mock.requests.find(request => request.pathname === '/agent/v1/changes');
-    assert.equal(changesRequest?.method, 'GET');
-    assert.deepEqual(changesRequest?.query, {
+    expect(changesRequest?.method).toBe('GET');
+    expect(changesRequest?.query).toEqual({
       kinds: 'message',
       since: 'now',
       wait: '25',
       limit: '1',
       items: '0',
     });
-    assert.ok(!cold.rawText.includes(AGENT_TOKEN));
-    assert.ok(!cold.rawText.includes(BRIDGE_TOKEN));
+    expect(!cold.rawText.includes(AGENT_TOKEN)).toBeTruthy();
+    expect(!cold.rawText.includes(BRIDGE_TOKEN)).toBeTruthy();
   });
 
   it('maps group @self, p2p, own messages, filters system/removals, and caches conversation metadata', async () => {
@@ -277,33 +276,34 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', sessionId: 'session-resume', since: 'cursor-cold', waitSec: 0, limit: 30 },
     });
-    assert.equal(response.status, 200, response.rawText);
-    assert.equal(response.json.cursor, 'cursor-1');
-    assert.equal(response.json.more, true);
+    expect(response.status, response.rawText).toBe(200);
+    expect(response.json.cursor).toBe('cursor-1');
+    expect(response.json.more).toBe(true);
     const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
-    assert.deepEqual(response.json.events, response.json.messages);
-    assert.equal(events.length, 3, response.rawText);
+    expect(response.json.events).toEqual(response.json.messages);
+    expect(events.length, response.rawText).toBe(3);
     const [group, p2p, own] = events;
-    assert.ok(group && p2p && own);
-    assert.equal(group.eventId, GROUP_MESSAGE);
-    assert.equal(group.providerMessageId, GROUP_MESSAGE);
-    assert.equal(group.openMessageId, 'om_inbound_group_0101');
-    assert.equal(group.chatId, 'oc_inbound_group');
-    assert.equal(group.providerChatId, GROUP_FEED);
-    assert.equal(group.openChatId, 'oc_inbound_group');
-    assert.equal(group.chatType, 'group');
-    assert.equal(group.chatMode, 'group');
-    assert.equal(group.chatName, '无 Bot 测试群');
-    assert.equal(group.isExternal, false);
-    assert.equal(group.rootMessageId, ROOT_MESSAGE);
-    assert.equal(group.parentMessageId, ROOT_MESSAGE);
-    assert.equal(group.threadId, 'thread-inbound-1');
-    assert.equal(group.sender.senderType, 'user');
-    assert.equal(group.sender.isSelf, false);
-    assert.equal(group.text, '@self /botmux hi');
-    assert.equal(group.hasAttachments, true);
-    assert.equal(group.createdAtMs, 1764501000123);
-    assert.deepEqual(group.mentions, [
+    expect(group && p2p && own).toBeTruthy();
+    if (!group || !p2p || !own) throw new Error('expected group, p2p, and own inbound events');
+    expect(group.eventId).toBe(GROUP_MESSAGE);
+    expect(group.providerMessageId).toBe(GROUP_MESSAGE);
+    expect(group.openMessageId).toBe('om_inbound_group_0101');
+    expect(group.chatId).toBe('oc_inbound_group');
+    expect(group.providerChatId).toBe(GROUP_FEED);
+    expect(group.openChatId).toBe('oc_inbound_group');
+    expect(group.chatType).toBe('group');
+    expect(group.chatMode).toBe('group');
+    expect(group.chatName).toBe('无 Bot 测试群');
+    expect(group.isExternal).toBe(false);
+    expect(group.rootMessageId).toBe(ROOT_MESSAGE);
+    expect(group.parentMessageId).toBe(ROOT_MESSAGE);
+    expect(group.threadId).toBe('thread-inbound-1');
+    expect(group.sender.senderType).toBe('user');
+    expect(group.sender.isSelf).toBe(false);
+    expect(group.text).toBe('@self /botmux hi');
+    expect(group.hasAttachments).toBe(true);
+    expect(group.createdAtMs).toBe(1764501000123);
+    expect(group.mentions).toEqual([
       {
         key: '@_user_1',
         userId: SELF_ID,
@@ -313,17 +313,17 @@ describe('imUserBridge generic read-only inbound polling', () => {
         isSelf: true,
       },
     ]);
-    assert.ok(!response.rawText.includes('file-key-not-exposed'));
-    assert.equal(p2p.chatType, 'p2p');
-    assert.equal(p2p.chatMode, 'direct');
-    assert.equal(p2p.chatId, 'oc_inbound_p2p');
-    assert.equal(p2p.text, '真人私聊消息');
-    assert.equal(own.sender.isSelf, true);
-    assert.equal(events.some(event => ['7620761272321400103', '7620761272321400104', '7620761272321400105'].includes(event.providerMessageId)), false);
+    expect(!response.rawText.includes('file-key-not-exposed')).toBeTruthy();
+    expect(p2p.chatType).toBe('p2p');
+    expect(p2p.chatMode).toBe('direct');
+    expect(p2p.chatId).toBe('oc_inbound_p2p');
+    expect(p2p.text).toBe('真人私聊消息');
+    expect(own.sender.isSelf).toBe(true);
+    expect(events.some(event => ['7620761272321400103', '7620761272321400104', '7620761272321400105'].includes(event.providerMessageId))).toBe(false);
     for (const request of ctx.mock.requests) {
-      assert.ok(!/read-position|read-all|unread|ack|pins/.test(request.pathname), request.pathname);
+      expect(!/read-position|read-all|unread|ack|pins/.test(request.pathname), request.pathname).toBeTruthy();
       if (request.pathname !== '/botmux/im-user-bridge/inbound/poll') {
-        assert.equal(request.method, 'GET', 'Inbound upstream reads must only use GET');
+        expect(request.method, 'Inbound upstream reads must only use GET').toBe('GET');
       }
     }
 
@@ -338,10 +338,10 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', cursor: 'cursor-1', waitSec: 0 },
     });
-    assert.equal(cached.status, 200, cached.rawText);
-    assert.equal((cached.json.events as unknown[]).length, 1);
-    assert.equal(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`), false);
-    assert.equal(ctx.mock.requests.some(request => request.pathname === '/agent/v1/me'), false);
+    expect(cached.status, cached.rawText).toBe(200);
+    expect((cached.json.events as unknown[]).length).toBe(1);
+    expect(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`)).toBe(false);
+    expect(ctx.mock.requests.some(request => request.pathname === '/agent/v1/me')).toBe(false);
   });
 
   it('hydrates mentions from numeric nested MessageView item.id when text-only parts contain an @ prefix', async () => {
@@ -375,14 +375,14 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', cursor: 'cursor-cold', waitSec: 0 },
     });
-    assert.equal(response.status, 200, response.rawText);
+    expect(response.status, response.rawText).toBe(200);
     const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
-    assert.equal(events.length, 1);
-    assert.equal(events[0]?.providerMessageId, messageId);
-    assert.equal(events[0]?.text, '@self /botmux hydrated');
-    assert.equal(events[0]?.mentions[0]?.isSelf, true);
-    assert.equal(events[0]?.mentions[0]?.userId, SELF_ID);
-    assert.equal(ctx.mock.requests.filter(request => request.pathname === `/agent/v1/messages/${messageId}`).length, 1);
+    expect(events.length).toBe(1);
+    expect(events[0]?.providerMessageId).toBe(messageId);
+    expect(events[0]?.text).toBe('@self /botmux hydrated');
+    expect(events[0]?.mentions[0]?.isSelf).toBe(true);
+    expect(events[0]?.mentions[0]?.userId).toBe(SELF_ID);
+    expect(ctx.mock.requests.filter(request => request.pathname === `/agent/v1/messages/${messageId}`).length).toBe(1);
   });
 
   it('parses sanitized real changes envelopes and compact details without losing the outer numeric id', async () => {
@@ -455,29 +455,25 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', sessionId: 'session-real-fixture', since: 'cursor-cold', waitSec: 0 },
     });
-    assert.equal(response.status, 200, response.rawText);
+    expect(response.status, response.rawText).toBe(200);
     const messages = response.json.messages as unknown as ImUserBridgeInboundEvent[];
-    assert.equal(messages.length, 2, response.rawText);
-    assert.equal(messages[0]?.providerMessageId, '42001');
-    assert.equal(messages[0]?.openMessageId, 'om_compact_42001');
-    assert.equal(messages[0]?.createdAtMs, 1764501000222);
-    assert.equal(messages[0]?.sender.userId, OTHER_ID);
-    assert.equal(messages[0]?.text, '@self /botmux real fixture');
-    assert.equal(messages[0]?.mentions[0]?.userId, SELF_ID);
-    assert.equal(messages[0]?.mentions[0]?.isSelf, true);
-    assert.equal(
-      messages[1]?.providerMessageId,
-      '42002',
-      'Default items=0 must emit an event hydrated from numeric nested MessageView item.id',
-    );
-    assert.equal(messages[1]?.text, 'thin envelope detail');
-    assert.equal((response.json.self as Record<string, unknown>).id, SELF_ID);
+    expect(messages.length, response.rawText).toBe(2);
+    expect(messages[0]?.providerMessageId).toBe('42001');
+    expect(messages[0]?.openMessageId).toBe('om_compact_42001');
+    expect(messages[0]?.createdAtMs).toBe(1764501000222);
+    expect(messages[0]?.sender.userId).toBe(OTHER_ID);
+    expect(messages[0]?.text).toBe('@self /botmux real fixture');
+    expect(messages[0]?.mentions[0]?.userId).toBe(SELF_ID);
+    expect(messages[0]?.mentions[0]?.isSelf).toBe(true);
+    expect(messages[1]?.providerMessageId, 'Default items=0 must emit an event hydrated from numeric nested MessageView item.id').toBe('42002');
+    expect(messages[1]?.text).toBe('thin envelope detail');
+    expect((response.json.self as Record<string, unknown>).id).toBe(SELF_ID);
     const request = ctx.mock.requests.filter(item => item.pathname === '/agent/v1/changes').at(-1);
-    assert.equal(request?.query.since, 'cursor-cold');
-    assert.equal(request?.query.wait, '0');
-    assert.equal(request?.query.items, '0');
-    assert.equal(request?.query.cursor, undefined);
-    assert.equal(request?.query.waitSec, undefined);
+    expect(request?.query.since).toBe('cursor-cold');
+    expect(request?.query.wait).toBe('0');
+    expect(request?.query.items).toBe('0');
+    expect(request?.query.cursor).toBe(undefined);
+    expect(request?.query.waitSec).toBe(undefined);
   });
 
   it('degrades per-message detail and metadata failures while advancing the cursor safely', async () => {
@@ -519,27 +515,28 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', cursor: 'cursor-cold', waitSec: 0 },
     });
-    assert.equal(response.status, 200, response.rawText);
-    assert.equal(response.json.cursor, 'cursor-after-degraded-enrich');
+    expect(response.status, response.rawText).toBe(200);
+    expect(response.json.cursor).toBe('cursor-after-degraded-enrich');
     const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
-    assert.equal(events.length, 2);
-    assert.equal(events[0]?.text, '@self /botmux degraded');
-    assert.equal(events[0]?.chatId, 'oc_inbound_group');
-    assert.equal(events[1]?.providerChatId, '7620761272321499999');
-    assert.equal(events[1]?.chatId, '7620761272321499999');
-    assert.equal(events[1]?.isExternal, true, 'Unknown external scope must fail conservatively');
+    expect(events.length).toBe(2);
+    expect(events[0]?.text).toBe('@self /botmux degraded');
+    expect(events[0]?.chatId).toBe('oc_inbound_group');
+    expect(events[1]?.providerChatId).toBe('7620761272321499999');
+    expect(events[1]?.chatId).toBe('7620761272321499999');
+    expect(events[1]?.isExternal, 'Unknown external scope must fail conservatively').toBe(true);
     const telemetryRaw = ctx.warnings.find(message => message.startsWith('{"event":"inbound_poll"'));
-    assert.ok(telemetryRaw, 'Expected one structured inbound telemetry record');
+    expect(telemetryRaw, 'Expected one structured inbound telemetry record').toBeTruthy();
+    if (!telemetryRaw) throw new Error('missing inbound telemetry record');
     const telemetry = JSON.parse(telemetryRaw) as Record<string, unknown>;
-    assert.equal(telemetry.dropped, 3);
-    assert.equal(telemetry.degraded, 3);
-    assert.equal(telemetry.parseNull, 1);
-    assert.equal(telemetry.missingFeedId, 1);
-    assert.equal(telemetry.emptyEnvelope, 1);
-    assert.equal(telemetry.detailDegraded, 2);
-    assert.equal(telemetry.conversationDegraded, 1);
-    assert.ok(!response.rawText.includes(AGENT_TOKEN));
-    assert.ok(!ctx.warnings.join('\n').includes(AGENT_TOKEN));
+    expect(telemetry.dropped).toBe(3);
+    expect(telemetry.degraded).toBe(3);
+    expect(telemetry.parseNull).toBe(1);
+    expect(telemetry.missingFeedId).toBe(1);
+    expect(telemetry.emptyEnvelope).toBe(1);
+    expect(telemetry.detailDegraded).toBe(2);
+    expect(telemetry.conversationDegraded).toBe(1);
+    expect(!response.rawText.includes(AGENT_TOKEN)).toBeTruthy();
+    expect(!ctx.warnings.join('\n').includes(AGENT_TOKEN)).toBeTruthy();
   });
 
   it('enforces a total enrichment budget and never emits an unhydrated thin envelope', async () => {
@@ -565,20 +562,21 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', since: 'cursor-cold', waitSec: 0 },
     });
-    assert.equal(response.status, 200, response.rawText);
+    expect(response.status, response.rawText).toBe(200);
     const messages = response.json.messages as unknown as ImUserBridgeInboundEvent[];
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0]?.text, 'full content survives budget exhaustion');
-    assert.equal(messages[0]?.chatId, GROUP_FEED);
-    assert.equal(ctx.mock.requests.some(request => /^\/agent\/v1\/messages\/\d+$/.test(request.pathname)), false);
-    assert.equal(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`), false);
+    expect(messages.length).toBe(1);
+    expect(messages[0]?.text).toBe('full content survives budget exhaustion');
+    expect(messages[0]?.chatId).toBe(GROUP_FEED);
+    expect(ctx.mock.requests.some(request => /^\/agent\/v1\/messages\/\d+$/.test(request.pathname))).toBe(false);
+    expect(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`)).toBe(false);
     const telemetryRaw = ctx.warnings.find(message => message.startsWith('{"event":"inbound_poll"'));
-    assert.ok(telemetryRaw);
+    expect(telemetryRaw).toBeTruthy();
+    if (!telemetryRaw) throw new Error('missing budget telemetry record');
     const telemetry = JSON.parse(telemetryRaw) as Record<string, unknown>;
-    assert.equal(telemetry.budgetExhausted, 2);
-    assert.equal(telemetry.dropped, 1);
-    assert.equal(telemetry.degraded, 2);
-    assert.equal(telemetry.emptyEnvelope, 1);
+    expect(telemetry.budgetExhausted).toBe(2);
+    expect(telemetry.dropped).toBe(1);
+    expect(telemetry.degraded).toBe(2);
+    expect(telemetry.emptyEnvelope).toBe(1);
   });
 
   it('waits for long polling without premature timeout and sanitizes upstream timeout errors', async () => {
@@ -598,15 +596,15 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', cursor: 'cursor-cold', waitSec: 1, limit: 50 },
     });
-    assert.equal(waited.status, 200, waited.rawText);
-    assert.ok(Date.now() - startedAt >= 40, 'Bridge must not return before the upstream long poll');
-    assert.equal(waited.json.cursor, 'cursor-long-poll');
+    expect(waited.status, waited.rawText).toBe(200);
+    expect(Date.now() - startedAt >= 40, 'Bridge must not return before the upstream long poll').toBeTruthy();
+    expect(waited.json.cursor).toBe('cursor-long-poll');
     const request = ctx.mock.requests.filter(item => item.pathname === '/agent/v1/changes').at(-1);
-    assert.equal(request?.query.wait, '1');
-    assert.equal(request?.query.items, '0');
-    assert.equal(request?.query.waitSec, undefined);
-    assert.equal(request?.query.cursor, undefined);
-    assert.equal(request?.query.limit, '50');
+    expect(request?.query.wait).toBe('1');
+    expect(request?.query.items).toBe('0');
+    expect(request?.query.waitSec).toBe(undefined);
+    expect(request?.query.cursor).toBe(undefined);
+    expect(request?.query.limit).toBe('50');
 
     ctx.mock.setResponse(
       'GET',
@@ -620,9 +618,9 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', cursor: 'cursor-long-poll', waitSec: 1 },
     });
-    assert.equal(timedOut.status, 504);
-    assert.equal(timedOut.json.code, 'upstream_timeout');
-    assert.ok(!timedOut.rawText.includes(AGENT_TOKEN));
+    expect(timedOut.status).toBe(504);
+    expect(timedOut.json.code).toBe('upstream_timeout');
+    expect(!timedOut.rawText.includes(AGENT_TOKEN)).toBeTruthy();
   });
 
   it('surfaces a clear CHANGES_UNAVAILABLE signal when the upstream journal is disabled', async () => {
@@ -640,10 +638,10 @@ describe('imUserBridge generic read-only inbound polling', () => {
       path: INBOUND_PATH,
       body: { platform: 'lark', since: 'now', waitSec: 0 },
     });
-    assert.equal(response.status, 503);
-    assert.equal(response.json.code, 'CHANGES_UNAVAILABLE');
-    assert.match(String(response.json.message), /changes journal.*enable/i);
-    assert.ok(!response.rawText.includes(AGENT_TOKEN));
+    expect(response.status).toBe(503);
+    expect(response.json.code).toBe('CHANGES_UNAVAILABLE');
+    expect(String(response.json.message)).toMatch(/changes journal.*enable/i);
+    expect(!response.rawText.includes(AGENT_TOKEN)).toBeTruthy();
   });
 
   it('sends quote and thread replies directly with numeric feed and provider message IDs', async () => {
@@ -661,12 +659,12 @@ describe('imUserBridge generic read-only inbound polling', () => {
         text: '数字 ID 引用回复',
       },
     });
-    assert.equal(quote.status, 200, quote.rawText);
-    assert.equal(quote.json.messageId, quote.json.providerMessageId);
-    assert.equal(typeof quote.json.openMessageId, 'string');
-    assert.equal(ctx.mock.sentMessages[0]?.kind, 'direct');
-    assert.equal(ctx.mock.sentMessages[0]?.targetId, GROUP_MESSAGE);
-    assert.equal(ctx.mock.sentMessages[0]?.body.replyMode, 'direct');
+    expect(quote.status, quote.rawText).toBe(200);
+    expect(quote.json.messageId).toBe(quote.json.providerMessageId);
+    expect(typeof quote.json.openMessageId).toBe('string');
+    expect(ctx.mock.sentMessages[0]?.kind).toBe('direct');
+    expect(ctx.mock.sentMessages[0]?.targetId).toBe(GROUP_MESSAGE);
+    expect(ctx.mock.sentMessages[0]?.body.replyMode).toBe('direct');
 
     const thread = await bridgeCall({
       port: ctx.service.port,
@@ -680,13 +678,13 @@ describe('imUserBridge generic read-only inbound polling', () => {
         text: '数字 ID 话题回复',
       },
     });
-    assert.equal(thread.status, 200, thread.rawText);
-    assert.equal(thread.json.messageId, thread.json.providerMessageId);
-    assert.equal(ctx.mock.sentMessages[1]?.kind, 'thread');
-    assert.equal(ctx.mock.sentMessages[1]?.targetId, ROOT_MESSAGE);
-    assert.equal(ctx.mock.sentMessages[1]?.body.replyMode, 'thread');
-    assert.equal(ctx.mock.requests.some(request => request.pathname.includes('/open-message/')), false);
-    assert.equal(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}/messages`), false);
-    assert.equal(ctx.mock.requests.some(request => request.pathname.includes('/open-chat/')), false);
+    expect(thread.status, thread.rawText).toBe(200);
+    expect(thread.json.messageId).toBe(thread.json.providerMessageId);
+    expect(ctx.mock.sentMessages[1]?.kind).toBe('thread');
+    expect(ctx.mock.sentMessages[1]?.targetId).toBe(ROOT_MESSAGE);
+    expect(ctx.mock.sentMessages[1]?.body.replyMode).toBe('thread');
+    expect(ctx.mock.requests.some(request => request.pathname.includes('/open-message/'))).toBe(false);
+    expect(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}/messages`)).toBe(false);
+    expect(ctx.mock.requests.some(request => request.pathname.includes('/open-chat/'))).toBe(false);
   });
 });

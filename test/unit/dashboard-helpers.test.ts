@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import {
   buildSaveConfigPatch,
   describeBridgeStatus,
@@ -10,22 +9,22 @@ import {
 
 describe('Dashboard validation and formatting helpers', () => {
   it('validates Base URL, Account Index, and Service Port inputs cleanly', () => {
-    assert.equal(validateBaseUrlInput('http://127.0.0.1:8081').ok, true);
-    assert.equal(validateBaseUrlInput('https://open-lark.example.com').ok, true);
-    assert.equal(validateBaseUrlInput('').ok, false);
-    assert.equal(validateBaseUrlInput('ws://127.0.0.1:8081').ok, false);
-    assert.equal(validateBaseUrlInput('http://user:pass@127.0.0.1:8081').ok, false);
+    expect(validateBaseUrlInput('http://127.0.0.1:8081').ok).toBe(true);
+    expect(validateBaseUrlInput('https://open-lark.example.com').ok).toBe(true);
+    expect(validateBaseUrlInput('').ok).toBe(false);
+    expect(validateBaseUrlInput('ws://127.0.0.1:8081').ok).toBe(false);
+    expect(validateBaseUrlInput('http://user:pass@127.0.0.1:8081').ok).toBe(false);
 
-    assert.equal(validateAccountIndexInput('').ok, true);
-    assert.equal(validateAccountIndexInput('0').ok, true);
-    assert.equal(validateAccountIndexInput('3').ok, true);
-    assert.equal(validateAccountIndexInput('-2').ok, false);
-    assert.equal(validateAccountIndexInput('foo').ok, false);
+    expect(validateAccountIndexInput('').ok).toBe(true);
+    expect(validateAccountIndexInput('0').ok).toBe(true);
+    expect(validateAccountIndexInput('3').ok).toBe(true);
+    expect(validateAccountIndexInput('-2').ok).toBe(false);
+    expect(validateAccountIndexInput('foo').ok).toBe(false);
 
-    assert.equal(validateServicePortInput('').ok, true);
-    assert.equal(validateServicePortInput('18950').ok, true);
-    assert.equal(validateServicePortInput('0').ok, false);
-    assert.equal(validateServicePortInput('70000').ok, false);
+    expect(validateServicePortInput('').ok).toBe(true);
+    expect(validateServicePortInput('18950').ok).toBe(true);
+    expect(validateServicePortInput('0').ok).toBe(false);
+    expect(validateServicePortInput('70000').ok).toBe(false);
   });
 
   it('builds write-only save patches without sending empty tokens', () => {
@@ -36,7 +35,7 @@ describe('Dashboard validation and formatting helpers', () => {
       accountIndexInput: '2',
       servicePortInput: '18951',
     });
-    assert.deepEqual(keepExisting, {
+    expect(keepExisting).toEqual({
       openLark: {
         baseUrl: 'http://127.0.0.1:8081',
         accountIndex: 2,
@@ -50,7 +49,7 @@ describe('Dashboard validation and formatting helpers', () => {
       clearToken: true,
       accountIndexInput: '',
     });
-    assert.deepEqual(cleared, {
+    expect(cleared).toEqual({
       openLark: {
         baseUrl: 'http://127.0.0.1:8081',
         accountIndex: null,
@@ -79,8 +78,8 @@ describe('Dashboard validation and formatting helpers', () => {
       },
       cfg,
     );
-    assert.equal(okSummary.tone, 'ok');
-    assert.ok(okSummary.title.includes('Alice'));
+    expect(okSummary.tone).toBe('ok');
+    expect(okSummary.title.includes('Alice')).toBeTruthy();
 
     const expiredSummary = describeBridgeStatus(
       {
@@ -95,8 +94,8 @@ describe('Dashboard validation and formatting helpers', () => {
       },
       cfg,
     );
-    assert.equal(expiredSummary.tone, 'err');
-    assert.ok(expiredSummary.title.includes('auth_expired'));
+    expect(expiredSummary.tone).toBe('err');
+    expect(expiredSummary.title.includes('auth_expired')).toBeTruthy();
 
     const notCfg = describeBridgeStatus(
       {
@@ -111,6 +110,6 @@ describe('Dashboard validation and formatting helpers', () => {
       },
       cfg,
     );
-    assert.equal(notCfg.tone, 'warn');
+    expect(notCfg.tone).toBe('warn');
   });
 });

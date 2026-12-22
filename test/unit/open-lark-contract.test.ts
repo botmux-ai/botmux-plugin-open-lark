@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { deriveStableClientId } from '../../src/bridge/client-id.ts';
 import {
   OPEN_LARK_ATTACHMENT_TIMEOUT_MS,
@@ -17,12 +16,12 @@ const UUID_V5_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 describe('Open Lark wire contract fixtures', () => {
   it('derives stable RFC-4122 UUIDv5 client IDs from the SHA-256 seed and operation', () => {
     const first = deriveStableClientId('client-request-001', 'rich-message');
-    assert.match(first, UUID_V5_RE);
-    assert.equal(first, deriveStableClientId('client-request-001', 'rich-message'));
-    assert.notEqual(first, deriveStableClientId('client-request-001', 'image-upload-1'));
-    assert.notEqual(first, deriveStableClientId('client-request-002', 'rich-message'));
-    assert.equal(first[14], '5');
-    assert.ok(['8', '9', 'a', 'b'].includes(first[19]!));
+    expect(first).toMatch(UUID_V5_RE);
+    expect(first).toBe(deriveStableClientId('client-request-001', 'rich-message'));
+    expect(first).not.toBe(deriveStableClientId('client-request-001', 'image-upload-1'));
+    expect(first).not.toBe(deriveStableClientId('client-request-002', 'rich-message'));
+    expect(first[14]).toBe('5');
+    expect(['8', '9', 'a', 'b'].includes(first[19]!)).toBeTruthy();
   });
 
   it('unwraps {attachments,item} details and concatenates only text-bearing parts', () => {
@@ -41,11 +40,12 @@ describe('Open Lark wire contract fixtures', () => {
         textPreview: 'Fallback preview must not replace parts',
       },
     });
-    assert.ok(parsed);
-    assert.equal(parsed.messageId, '7620761272321200001');
-    assert.equal(parsed.feedId, '7620761272321200002');
-    assert.equal(parsed.text, 'First half and second half');
-    assert.equal(parsed.senderName, 'Test Sender');
+    expect(parsed).toBeTruthy();
+    if (!parsed) throw new Error('expected parsed contract message');
+    expect(parsed.messageId).toBe('7620761272321200001');
+    expect(parsed.feedId).toBe('7620761272321200002');
+    expect(parsed.text).toBe('First half and second half');
+    expect(parsed.senderName).toBe('Test Sender');
   });
 
   it('parses real items[] pages with textPreview fallback and parts text for anchor matching', () => {
@@ -67,9 +67,9 @@ describe('Open Lark wire contract fixtures', () => {
       nextOlderCursor: '41',
       minPosition: '40',
     });
-    assert.equal(parsed.length, 2);
-    assert.equal(parsed[0]?.text, 'Preview-only anchor text');
-    assert.equal(parsed[1]?.text, 'Part-based anchor text');
+    expect(parsed.length).toBe(2);
+    expect(parsed[0]?.text).toBe('Preview-only anchor text');
+    expect(parsed[1]?.text).toBe('Part-based anchor text');
   });
 
   it('parses the real emoji {items,groups} catalog and allowlists only safe icon filenames', () => {
@@ -88,38 +88,38 @@ describe('Open Lark wire contract fixtures', () => {
       ],
       groups: [{ id: 'people', keys: ['OK', 'NEW', 'BAD'] }],
     });
-    assert.equal(parsed.items.length, 3);
-    assert.deepEqual(parsed.items[0], {
+    expect(parsed.items.length).toBe(3);
+    expect(parsed.items[0]).toEqual({
       key: 'OK',
       label: 'OK',
       iconKey: 'emoji_ok_v2.png',
       resourceKey: 'emoji_ok_v2.png',
       skinKeys: ['OK_LIGHT', 'OK_DARK'],
     });
-    assert.equal(parsed.items[1]?.iconKey, undefined);
-    assert.equal(parsed.items[2]?.iconKey, undefined);
-    assert.deepEqual(parsed.groups, [{ id: 'people', keys: ['OK', 'NEW', 'BAD'] }]);
+    expect(parsed.items[1]?.iconKey).toBe(undefined);
+    expect(parsed.items[2]?.iconKey).toBe(undefined);
+    expect(parsed.groups).toEqual([{ id: 'people', keys: ['OK', 'NEW', 'BAD'] }]);
   });
 
   it('filters mentions and emojis against exact source-text markers', () => {
     const text = '@Alice @所有人 [OK]';
-    assert.deepEqual(validateAndFilterMentions([
+    expect(validateAndFilterMentions([
       { id: '1001', name: 'Alice' },
       { id: '1002', name: 'Missing' },
       { id: 'all', name: '所有人', isAll: true },
-    ], text), [
+    ], text)).toEqual([
       { userId: '1001', name: 'Alice' },
       { userId: 'all', name: '所有人' },
     ]);
-    assert.deepEqual(validateAndFilterEmojis([
+    expect(validateAndFilterEmojis([
       { key: 'OK', label: 'OK' },
       { key: 'NO', label: 'Missing' },
       { key: '', label: 'OK' },
-    ], text), [{ key: 'OK', label: 'OK' }]);
+    ], text)).toEqual([{ key: 'OK', label: 'OK' }]);
   });
 
   it('keeps each attachment upstream timeout below the 40-second gateway budget', () => {
-    assert.equal(OPEN_LARK_ATTACHMENT_TIMEOUT_MS, 25_000);
-    assert.ok(OPEN_LARK_ATTACHMENT_TIMEOUT_MS < 40_000);
+    expect(OPEN_LARK_ATTACHMENT_TIMEOUT_MS).toBe(25_000);
+    expect(OPEN_LARK_ATTACHMENT_TIMEOUT_MS < 40_000).toBeTruthy();
   });
 });
