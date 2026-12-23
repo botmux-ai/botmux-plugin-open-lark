@@ -389,7 +389,21 @@ export interface OpenLarkConversationInfo {
   chatType?: string;
   chatMode?: string;
   isP2p?: boolean;
+  /** Raw `isGroup` flag from the Open Lark conversation detail DTO. */
+  isGroup?: boolean;
+  /**
+   * External scope resolved from every supported flag (`isExternal`,
+   * `isExternalGroup`, snake_case aliases) and the external group tag.
+   * Sparse omission on a complete detail record resolves to `false`; a partial
+   * feed-only record leaves it `undefined` so callers can fail closed.
+   */
   isExternal?: boolean;
+  /**
+   * True when the source record is a complete GET conversation detail carrying
+   * full metadata (`isGroup` / `chatMode` / `groupTags`). Used to distinguish a
+   * confirmed internal conversation from a degraded/partial enrichment.
+   */
+  detailComplete?: boolean;
   memberCount?: number;
   name?: string;
 }

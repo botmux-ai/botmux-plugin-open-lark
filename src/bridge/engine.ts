@@ -49,6 +49,7 @@ import { PersistentIdCache, makeCacheNamespaceKey } from '../state/cache.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { BridgeProtocolError } from './errors.ts';
 import { deriveStableClientId } from './client-id.ts';
+import { sanitizeInboundEventText } from './inbound-text.ts';
 import {
   mergeMessageCandidates,
   validateImUserBridgeAttachments,
@@ -643,6 +644,7 @@ export class ImUserBridgeEngine {
     change: OpenLarkMessageChange,
     self: ImUserBridgeSelf,
     conversation: OpenLarkConversationInfo,
+    externalScopeConfirmed: boolean,
   ): ImUserBridgeInboundEvent {
     const message = change.message;
     const p2p =
@@ -680,8 +682,10 @@ export class ImUserBridgeEngine {
       chatType: p2p ? 'p2p' : 'group',
       chatMode: p2p ? 'direct' : mode === 'topic' || mode === 'thread' ? 'topic' : 'group',
       ...(conversation.name ? { chatName: conversation.name } : {}),
-      // Unknown external scope is conservatively exposed as external, never internal.
-      isExternal: conversation.isExternal === false ? false : true,
+      // Internal scope is only trusted when a complete GET conversation detail
+      // was successfully parsed and contains no external marker. Any failed,
+      // timed-out, budget-exhausted or partial metadata stays fail-closed.
+      isExternal: externalScopeConfirmed ? conversation.isExternal === true : true,
       ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
       ...(message.parentMessageId ? { parentMessageId: message.parentMessageId } : {}),
       ...(message.threadId ? { threadId: message.threadId } : {}),
@@ -691,7 +695,9 @@ export class ImUserBridgeEngine {
         isSelf: message.isMine === true || sameIdentity(senderIdentity, self),
       },
       mentions,
-      text: message.text ?? '',
+      // Protocol boundary: strip forbidden controls and cap at 8000 UTF-16
+      // units (surrogate-safe) so a poison-pill text cannot fail the whole poll.
+      text: sanitizeInboundEventText(message.text),
       hasAttachments: message.hasAttachments,
       createdAtMs: message.createTimeMs ?? this.now(),
     };
@@ -748,17 +754,23 @@ export class ImUserBridgeEngine {
       ...message.conversation,
       feedId,
     };
+    // Only a successfully fetched, complete conversation detail may resolve
+    // the sparse external flags to "internal". Failure/timeout/budget/partial
+    // all leave this false so buildInboundEvent stays fail-closed.
+    let externalScopeConfirmed = false;
     if (Date.now() < deadline) {
       try {
+        const detail = await this.getInboundConversation(
+          client,
+          nsKey,
+          feedId,
+          Math.max(1, Math.min(3_000, deadline - Date.now())),
+        );
         conversation = {
           ...conversation,
-          ...await this.getInboundConversation(
-            client,
-            nsKey,
-            feedId,
-            Math.max(1, Math.min(3_000, deadline - Date.now())),
-          ),
+          ...detail,
         };
+        externalScopeConfirmed = detail.detailComplete === true;
       } catch (err) {
         telemetry.degraded = true;
         telemetry.conversationDegraded = true;
@@ -784,7 +796,7 @@ export class ImUserBridgeEngine {
         this.safeWarn(`Inbound conversation ${feedId} mapping cache degraded`, err);
       }
     }
-    return this.buildInboundEvent(change, self, conversation);
+    return this.buildInboundEvent(change, self, conversation, externalScopeConfirmed);
   }
 
   /** Implements POST /botmux/im-user-bridge/inbound/poll using strictly read-only GETs. */
@@ -892,7 +904,13 @@ export class ImUserBridgeEngine {
       self,
       events,
     }) as Omit<ImUserBridgeInboundPollResponse, 'messages'>;
-    return { ...redacted, messages: redacted.events };
+    // Redaction can in principle replace text with a longer token; re-apply the
+    // protocol text contract to the exact bytes that leave the plugin.
+    const safeEvents = (redacted.events ?? []).map(event => ({
+      ...event,
+      text: sanitizeInboundEventText(event.text),
+    }));
+    return { ...redacted, events: safeEvents, messages: safeEvents };
   }
 
   /**

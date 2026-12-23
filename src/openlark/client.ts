@@ -349,6 +349,77 @@ function pickBoolean(...candidates: unknown[]): boolean | undefined {
   return undefined;
 }
 
+/**
+ * Resolve the external-scope boolean from every wire spelling Open Lark may
+ * emit. The detail DTO is sparse: internal conversations omit all of these
+ * fields, while cross-tenant p2p chats set `isExternal` and cross-tenant
+ * groups set `isExternalGroup` (snake_case aliases for older builds).
+ * Returns `true` if any flag is explicitly true, `false` if the only explicit
+ * booleans are false, and `undefined` when no flag is present.
+ */
+function pickExternalScope(rec: Record<string, unknown>): boolean | undefined {
+  const candidates = [
+    rec.isExternal,
+    rec.is_external,
+    rec.external,
+    rec.isExternalGroup,
+    rec.is_external_group,
+  ];
+  if (candidates.some(value => value === true)) return true;
+  if (candidates.some(value => value === false)) return false;
+  return undefined;
+}
+
+/**
+ * Open Lark tags external groups with a localized "external" label
+ * (`外部` in zh-CN, `External` in en-US, or the raw `external` token). Accept
+ * string arrays, comma-separated strings and `{ name | label | tagName | text }`
+ * tag objects.
+ */
+function conversationTagsMarkExternal(value: unknown): boolean {
+  let tags: unknown[];
+  if (Array.isArray(value)) {
+    tags = value;
+  } else if (typeof value === 'string') {
+    tags = value.split(/[,;|]/);
+  } else {
+    return false;
+  }
+  for (const tag of tags) {
+    let label: unknown = tag;
+    const tagRecord = asRecord(tag);
+    if (tagRecord) {
+      label =
+        tagRecord.name ??
+        tagRecord.label ??
+        tagRecord.tagName ??
+        tagRecord.text ??
+        tagRecord.value;
+    }
+    if (typeof label === 'string' && /外部|external/i.test(label)) return true;
+  }
+  return false;
+}
+
+/**
+ * A GET /agent/v1/conversations/:feedId detail record carries the full
+ * conversation metadata (`isGroup`, always-present `chatMode`, and the
+ * `groupTags` array for groups). Compact change `where`/feed-only records do
+ * not, so this is the signal that sparse omission can be trusted as internal.
+ */
+function isCompleteConversationDetail(
+  rec: Record<string, unknown>,
+  isGroup: boolean | undefined,
+  chatMode: string | undefined,
+): boolean {
+  return (
+    isGroup !== undefined ||
+    chatMode !== undefined ||
+    Array.isArray(rec.groupTags) ||
+    Array.isArray(rec.group_tags)
+  );
+}
+
 export function cleanInboundMessageText(value: string | undefined): string {
   if (!value) return '';
   return value
@@ -430,7 +501,14 @@ function parseInboundMention(value: unknown): OpenLarkInboundMention | null {
   };
 }
 
-function parseConversationInfo(
+/**
+ * Parse a conversation record. Used both for the strict GET conversation
+ * detail and for the compact conversation objects embedded in change/message
+ * payloads. A complete detail record with no external marker resolves to
+ * `isExternal: false` (Open Lark omits the flags for internal chats); partial
+ * records leave `isExternal` undefined so the engine can fail closed.
+ */
+export function parseOpenLarkConversation(
   value: unknown,
   fallbackFeedId?: string,
 ): OpenLarkConversationInfo | null {
@@ -465,6 +543,7 @@ function parseConversationInfo(
     chatType === 'single';
   const explicitP2p = pickBoolean(rec.isP2p, rec.is_p2p);
   const isP2p = explicitP2p ?? (direct ? true : chatType === 'group' ? false : undefined);
+  const isGroup = pickBoolean(rec.isGroup, rec.is_group);
   const memberCount =
     typeof rec.memberCount === 'number' && Number.isFinite(rec.memberCount)
       ? rec.memberCount
@@ -472,14 +551,28 @@ function parseConversationInfo(
         ? rec.member_count
         : undefined;
   const name = pickString(rec.name, rec.title, rec.displayName, rec.display_name);
-  const isExternal = pickBoolean(rec.isExternal, rec.is_external, rec.external);
+  const externalFlag = pickExternalScope(rec);
+  const externalTag = conversationTagsMarkExternal(rec.groupTags ?? rec.group_tags);
+  const detailComplete = isCompleteConversationDetail(rec, isGroup, chatMode);
+  let isExternal: boolean | undefined;
+  if (externalFlag === true || externalTag) {
+    isExternal = true;
+  } else if (externalFlag === false) {
+    isExternal = false;
+  } else if (detailComplete) {
+    // Sparse-boolean contract: a complete detail without an external marker is
+    // an internal conversation. Partial feed-only records stay undefined.
+    isExternal = false;
+  }
   return {
     feedId,
     ...(openChatId ? { openChatId } : {}),
     ...(chatType ? { chatType } : {}),
     ...(chatMode ? { chatMode } : {}),
     ...(isP2p !== undefined ? { isP2p } : {}),
+    ...(isGroup !== undefined ? { isGroup } : {}),
     ...(isExternal !== undefined ? { isExternal } : {}),
+    detailComplete,
     ...(memberCount !== undefined ? { memberCount } : {}),
     ...(name ? { name } : {}),
   };
@@ -527,7 +620,7 @@ export function parseOpenLarkInboundMessage(value: unknown): OpenLarkInboundMess
     compactMessageId;
   if (!messageId) return null;
   const signals = asRecord(rec.signals) ?? {};
-  const conversation = parseConversationInfo(rec);
+  const conversation = parseOpenLarkConversation(rec);
   const feedId = pickNumericId(
     unwrapped.feedId,
     unwrapped.feed_id,
@@ -1250,7 +1343,7 @@ export class OpenLarkClient {
       path: `/agent/v1/conversations/open-chat/${encodeURIComponent(openChatId)}`,
       timeoutMs: opts?.timeoutMs ?? 8_000,
     });
-    const info = parseConversationInfo(json);
+    const info = parseOpenLarkConversation(json);
     if (!info) {
       throw new OpenLarkHttpError(
         404,
@@ -1271,7 +1364,7 @@ export class OpenLarkClient {
       path: `/agent/v1/conversations/${encodeURIComponent(feedId)}`,
       timeoutMs: opts?.timeoutMs ?? 3_000,
     });
-    const info = parseConversationInfo(json, feedId);
+    const info = parseOpenLarkConversation(json, feedId);
     if (!info) {
       throw new OpenLarkHttpError(
         502,
