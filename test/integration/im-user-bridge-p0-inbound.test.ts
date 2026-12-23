@@ -529,4 +529,165 @@ describe('P0 inbound fixes: external scope + text protocol safety', () => {
       expect(event.text.length).toBeLessThanOrEqual(8_000);
     }
   });
+
+  it('P1-deadline: a long-poll wait longer than enrichment budget must not consume it (delayed thin envelope)', async () => {
+    // Enrichment budget is 500ms but /changes waits 1200ms before returning a
+    // items:0 thin envelope. The budget must start AFTER the wait, so the
+    // detail + conversation enrichment still runs and the message is delivered.
+    const ctx = await setup({ inboundEnrichBudgetMs: 500 });
+    cleanups.push(ctx.close);
+    const feedId = '7620761272323000200';
+    const messageId = '7620761272323000201';
+    ctx.mock.setResponse('GET', `/agent/v1/messages/${messageId}`, {
+      item: {
+        id: messageId,
+        feedId,
+        where: { feedId, kind: 'group' },
+        author: { id: OTHER_ID, name: 'Alice', userType: 'user' },
+        time: 1764501000000,
+        text: 'delayed thin message body',
+        parts: [{ type: 'text', text: 'delayed thin message body' }],
+      },
+    });
+    ctx.mock.setResponse('GET', `/agent/v1/conversations/${feedId}`, {
+      feedId,
+      isGroup: true,
+      chatMode: 'group',
+      groupTags: [],
+    });
+    ctx.mock.changeBatches.push({
+      cursor: 'cursor-delayed-c1',
+      delayMs: 1_200,
+      changes: [
+        // Thin compact envelope: numeric id + feedId only, no item/parts/text.
+        { seq: 201, kind: 'message', op: 'add', id: messageId, feedId },
+      ],
+    });
+
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'cursor-delayed', waitSec: 20 },
+    });
+    expect(response.status, response.rawText).toBe(200);
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    expect(events.length, 'delayed thin message must not be silently dropped').toBe(1);
+    expect(events[0]?.text).toBe('delayed thin message body');
+    expect(events[0]?.isExternal).toBe(false);
+    // Cursor legitimately advances only because the message was delivered.
+    expect(response.json.cursor).toBe('cursor-delayed-c1');
+    expect(
+      ctx.mock.requests.some(request => request.pathname === `/agent/v1/messages/${messageId}`),
+      'detail enrichment must run after the long wait',
+    ).toBe(true);
+    expect(
+      ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${feedId}`),
+      'conversation scope enrichment must run after the long wait',
+    ).toBe(true);
+  }, 30_000);
+
+  it('P3: captures inline external evidence before message-detail merge (detail false must not overwrite)', async () => {
+    const ctx = await setup();
+    cleanups.push(ctx.close);
+    const feedId = '7620761272325000300';
+    const messageId = '7620761272325000301';
+    // Detail enrichment returns a complete INTERNAL conversation whose
+    // sparse-synthesized isExternal:false would spread over the inline true.
+    ctx.mock.setResponse('GET', `/agent/v1/messages/${messageId}`, {
+      item: {
+        id: messageId,
+        feedId,
+        isGroup: true,
+        chatMode: 'group',
+        groupTags: [],
+        author: { id: OTHER_ID, name: 'Alice' },
+        parts: [{ type: 'text', text: 'p3 merge evidence' }],
+      },
+    });
+    ctx.mock.setResponse('GET', `/agent/v1/conversations/${feedId}`, {
+      feedId,
+      isGroup: true,
+      chatMode: 'group',
+      groupTags: [],
+    });
+    ctx.mock.changeBatches.push({
+      cursor: 'cursor-p3-merge',
+      changes: [
+        {
+          seq: 301,
+          kind: 'message',
+          op: 'add',
+          id: messageId,
+          feedId,
+          where: { feedId, kind: 'group', isExternal: true },
+        },
+      ],
+    });
+
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'cursor-p3-merge', waitSec: 0 },
+    });
+    expect(response.status, response.rawText).toBe(200);
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    expect(events.length).toBe(1);
+    expect(events[0]?.text).toBe('p3 merge evidence');
+    expect(events[0]?.isExternal, 'pre-merge inline true must remain monotonic').toBe(true);
+  });
+
+  it('P2-deadline-shrink: a slow detail re-read on the shrink page gets a fresh budget and stays internal', async () => {
+    // 250ms per conversation detail. The large first page keeps workers busy
+    // past the 2500ms window budget; the byte-shrink re-read must receive its
+    // OWN fresh budget so the 12-message prefix is confirmed internal rather
+    // than fail-closed external via a shared expired deadline.
+    const ctx = await setup({ inboundEnrichBudgetMs: 2_500 });
+    cleanups.push(ctx.close);
+    ctx.mock.setRouteDelay('GET', '/agent/v1/conversations/', 250);
+
+    const total = 44;
+    const prefixCount = 12;
+    const longText = '字'.repeat(8_000);
+    const changes = Array.from({ length: total }, (_, index) => {
+      const feedId = `7620761272324${String(3_000 + index)}`;
+      const messageId = `7620761272324${String(4_000 + index)}`;
+      ctx.mock.addConversation({
+        feedId,
+        openChatId: `oc_slow_${index}`,
+        chatType: 'group',
+        chatMode: 'group',
+        isP2p: false,
+        isExternal: false,
+        name: `slow group ${index}`,
+        messages: [],
+        members: [],
+      });
+      return textChange(messageId, feedId, longText);
+    });
+    ctx.mock.changeBatches.push({ cursor: 'cursor-slow-full', changes });
+    ctx.mock.changeBatches.push({ cursor: 'cursor-slow-prefix', changes: changes.slice(0, prefixCount) });
+
+    const response = await bridgeCall({
+      port: ctx.service.port,
+      method: 'POST',
+      path: INBOUND_PATH,
+      body: { platform: 'lark', since: 'cursor-slow', waitSec: 0, limit: 50 },
+    });
+    expect(response.status, response.rawText).toBe(200);
+    const wireBytes = Buffer.byteLength(response.rawText, 'utf8');
+    expect(wireBytes).toBeLessThanOrEqual(1024 * 1024);
+    const events = response.json.messages as unknown as ImUserBridgeInboundEvent[];
+    expect(events.length).toBe(prefixCount);
+    for (const event of events) {
+      expect(event.isExternal, `shrink prefix feed ${event.providerChatId} must stay internal`).toBe(false);
+    }
+    expect(response.json.cursor).toBe('cursor-slow-prefix');
+
+    const telemetryRaw = ctx.warnings.find(message => message.startsWith('{"event":"inbound_poll"'));
+    expect(telemetryRaw).toBeTruthy();
+    const telemetry = JSON.parse(telemetryRaw!) as Record<string, unknown>;
+    expect(telemetry.budgetExhausted, 'shrink window must not exhaust its fresh budget').toBe(0);
+  }, 30_000);
 });

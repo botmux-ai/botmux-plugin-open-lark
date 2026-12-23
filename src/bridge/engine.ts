@@ -83,6 +83,12 @@ const INBOUND_SELF_TTL_MS = 60_000;
 const MAX_INBOUND_CONVERSATION_CACHE = 500;
 const INBOUND_ENRICH_CONCURRENCY = 4;
 const INBOUND_ENRICH_BUDGET_MS = 10_000;
+// Core's gateway times out a plugin poll at `wait + 10s` grace (see
+// inboundPollTimeoutMs). The whole pollInbound handler — long poll plus every
+// shrink re-read/enrichment — must stay inside this outer wall-clock cap.
+const INBOUND_POLL_TOTAL_GRACE_MS = 10_000;
+// Do not start another shrink re-read when less than this remains on the cap.
+const INBOUND_SHRINK_MIN_REMAINING_MS = 1_000;
 const EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
 const INLINE_IMAGE_MARKER = '￼';
 const EDITOR_TYPES = new Set<ImUserBridgeEditorType>(['simple', 'rich', 'markdown', 'post']);
@@ -744,6 +750,11 @@ export class ImUserBridgeEngine {
     deadline: number,
     telemetry: InboundItemTelemetry,
   ): Promise<ImUserBridgeInboundEvent | null> {
+    // Capture explicit external evidence from the ORIGINAL inline change before
+    // any message-detail merge: mergeInboundMessages spreads the detail's
+    // conversation last, so a detail's sparse-synthesized `isExternal:false`
+    // could otherwise overwrite an inline `isExternal:true`.
+    const originalInlineExternalEvidence = change.message.conversation?.isExternal === true;
     let message = change.message;
     const needsDetail = !message.hasFullContent ||
       (message.text?.includes('@') && message.mentions.length === 0);
@@ -783,9 +794,11 @@ export class ImUserBridgeEngine {
       return null;
     }
     change = { ...change, message };
-    // Explicit external evidence on the inline change/where record is monotonic:
-    // a later sparse-synthesized `isExternal:false` must never downgrade it.
-    const inlineExternalEvidence = message.conversation?.isExternal === true;
+    // Monotonic external evidence: the ORIGINAL inline flag (captured before
+    // merge) plus any explicit true that survived the detail merge. A sparse
+    // synthesized false from the detail must never downgrade either.
+    const inlineExternalEvidence =
+      originalInlineExternalEvidence || message.conversation?.isExternal === true;
     // The 60s cache contributes routing fields only, never the authorization.
     const cachedRouting = this.getCachedConversationRouting(nsKey, feedId);
     let conversation: OpenLarkConversationInfo = {
@@ -883,8 +896,11 @@ export class ImUserBridgeEngine {
     if (!self.id.trim()) {
       throw new BridgeProtocolError(503, 'self_unavailable', 'Open Lark did not provide a non-empty self.id.');
     }
-    const enrichStartedAt = Date.now();
-    const deadline = enrichStartedAt + this.inboundEnrichBudgetMs;
+    const pollStartedAt = Date.now();
+    // Outer wall-clock cap matching Core's `wait + 10s` gateway timeout. Each
+    // window gets its OWN enrichment budget after its own `/changes` returns;
+    // this outer cap only bounds the cumulative time across shrink re-reads.
+    const outerDeadline = pollStartedAt + waitSec * 1_000 + INBOUND_POLL_TOTAL_GRACE_MS;
 
     // Byte-budget aware paging. A page of max-length CJK texts can cross Core's
     // 1 MiB response cap once the `messages` + `events` aliases are both
@@ -899,7 +915,7 @@ export class ImUserBridgeEngine {
       since,
       waitSec,
       limit: activeLimit,
-      deadline,
+      outerDeadline,
     });
     let built = this.buildInboundPollResponse(window.polled, self, window.events);
     let bodyBytes = measureJsonBytes(built.response);
@@ -908,7 +924,8 @@ export class ImUserBridgeEngine {
       bodyBytes > INBOUND_RESPONSE_BUDGET_BYTES &&
       window.events.length > 1 &&
       activeLimit > 1 &&
-      shrinkAttempts < 8
+      shrinkAttempts < 8 &&
+      Date.now() + INBOUND_SHRINK_MIN_REMAINING_MS < outerDeadline
     ) {
       activeLimit = shrinkPollLimit(activeLimit);
       shrinkAttempts += 1;
@@ -919,7 +936,7 @@ export class ImUserBridgeEngine {
         since,
         waitSec: 0,
         limit: activeLimit,
-        deadline,
+        outerDeadline,
       });
       built = this.buildInboundPollResponse(window.polled, self, window.events);
       bodyBytes = measureJsonBytes(built.response);
@@ -966,13 +983,19 @@ export class ImUserBridgeEngine {
         byteShrinkAttempts: shrinkAttempts,
         responseBytes: bodyBytes,
         enrichBudgetMs: this.inboundEnrichBudgetMs,
-        enrichElapsedMs: Date.now() - enrichStartedAt,
+        pollElapsedMs: Date.now() - pollStartedAt,
       }));
     }
     return built.response;
   }
 
-  /** Pull one changes page and enrich every change into inbound events. */
+  /**
+   * Pull one changes page and enrich every change into inbound events. The
+   * enrichment budget is created ONLY after the long-poll `/changes` returns,
+   * so a wait of up to `waitSec` does not consume the enrichment budget; each
+   * window (first pull and every shrink re-read) gets an independent budget,
+   * clamped by the shared outer wall-clock cap.
+   */
   private async pollInboundWindow(args: {
     client: OpenLarkClient;
     nsKey: string;
@@ -980,16 +1003,18 @@ export class ImUserBridgeEngine {
     since: string;
     waitSec: number;
     limit: number;
-    deadline: number;
+    outerDeadline: number;
   }): Promise<{
     polled: Awaited<ReturnType<OpenLarkClient['pollMessageChanges']>>;
     mapped: Array<{ event: ImUserBridgeInboundEvent | null; telemetry: InboundItemTelemetry }>;
     events: ImUserBridgeInboundEvent[];
   }> {
-    const { client, nsKey, self, since, waitSec, limit, deadline } = args;
+    const { client, nsKey, self, since, waitSec, limit, outerDeadline } = args;
     const polled = await this.mapUpstreamErrors(() =>
       client.pollMessageChanges({ since, waitSec, limit, items: 0 }),
     );
+    const windowDeadline = Date.now() + this.inboundEnrichBudgetMs;
+    const deadline = Math.min(windowDeadline, outerDeadline);
     const mapped = await mapWithConcurrency(
       polled.changes,
       INBOUND_ENRICH_CONCURRENCY,

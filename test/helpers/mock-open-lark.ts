@@ -151,6 +151,16 @@ export class MockOpenLarkServer {
   readonly changeBatches: MockMessageChangeBatch[] = [];
   coldChangeCursor = 'cursor-cold';
   changesDelayMs = 0;
+  /**
+   * Optional latency injected into matching requests, used by deadline/timing
+   * regression tests. Match is `${method} ${pathnamePrefix}`; longest prefix
+   * wins. Empty by default so existing tests are unaffected.
+   */
+  readonly routeDelays: Array<{ method: string; pathPrefix: string; delayMs: number }> = [];
+
+  setRouteDelay(method: string, pathPrefix: string, delayMs: number): void {
+    this.routeDelays.push({ method: method.toUpperCase(), pathPrefix, delayMs });
+  }
   emojiItems: Array<Record<string, unknown>> = [
     { key: 'OK', label: 'OK', imageUrl: '/agent/v1/media/emoji_ok_v2.png', skinKeys: [] },
     { key: 'THUMBSUP', label: 'Thumbs up', imageUrl: '/agent/v1/media/emoji_thumbsup_v2.png', skinKeys: [] },
@@ -644,6 +654,13 @@ export class MockOpenLarkServer {
 
     if (!this.checkAuth(req, res)) return;
     if (!this.validateRequestContracts(method, url.pathname, query, body, res)) return;
+
+    const matchedDelay = this.routeDelays
+      .filter(entry => entry.method === method && url.pathname.startsWith(entry.pathPrefix))
+      .sort((a, b) => b.pathPrefix.length - a.pathPrefix.length)[0];
+    if (matchedDelay && matchedDelay.delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, matchedDelay.delayMs));
+    }
 
     const override = this.responseOverrides.get(`${method} ${url.pathname}`);
     if (override) {
