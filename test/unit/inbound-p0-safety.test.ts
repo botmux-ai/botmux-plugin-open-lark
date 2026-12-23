@@ -4,6 +4,7 @@ import {
   IM_USER_BRIDGE_INBOUND_TEXT_MAX_LENGTH,
   sanitizeInboundEventText,
 } from '../../src/bridge/inbound-text.ts';
+import { SecretRegistry } from '../../src/security/redact.ts';
 
 // The exact host protocol rule from botmux Core
 // `parseImUserBridgeInboundMessage` (PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH).
@@ -227,5 +228,127 @@ describe('sanitizeInboundEventText protocol safety (P0)', () => {
     expect(sanitizeInboundEventText(null)).toBe('');
     expect(sanitizeInboundEventText(42)).toBe('');
     expect(sanitizeInboundEventText('')).toBe('');
+  });
+});
+
+describe('adversarial review regressions (P1/P2)', () => {
+  it('P1-2: rejects a one-field chatMode-only detail as incomplete', () => {
+    const info = parseOpenLarkConversation({ feedId: '81001', chatMode: 'group' });
+    expect(info?.detailComplete).toBe(false);
+    expect(info?.isExternal).toBeUndefined();
+  });
+
+  it('P1-2: requires isGroup boolean AND chatMode for groups AND groupTags array', () => {
+    // isGroup + chatMode but missing groupTags -> incomplete group detail.
+    const missingTags = parseOpenLarkConversation({
+      feedId: '1', isGroup: true, chatMode: 'group',
+    });
+    expect(missingTags?.detailComplete).toBe(false);
+    expect(missingTags?.isExternal).toBeUndefined();
+
+    // isGroup present but chatMode missing -> incomplete.
+    const missingMode = parseOpenLarkConversation({
+      feedId: '2', isGroup: true, groupTags: [],
+    });
+    expect(missingMode?.detailComplete).toBe(false);
+
+    // chatMode only (no isGroup) -> incomplete even with tags.
+    const noIsGroup = parseOpenLarkConversation({
+      feedId: '3', chatMode: 'group', groupTags: [],
+    });
+    expect(noIsGroup?.detailComplete).toBe(false);
+
+    // Full internal group shape is complete and internal.
+    const fullGroup = parseOpenLarkConversation({
+      feedId: '4', isGroup: true, chatMode: 'group', groupTags: [],
+    });
+    expect(fullGroup?.detailComplete).toBe(true);
+    expect(fullGroup?.isExternal).toBe(false);
+
+    // Full p2p shape needs only isGroup:false + chatMode:direct.
+    const fullP2p = parseOpenLarkConversation({
+      feedId: '5', isGroup: false, chatMode: 'direct',
+    });
+    expect(fullP2p?.detailComplete).toBe(true);
+    expect(fullP2p?.isExternal).toBe(false);
+  });
+
+  it('P1-3: checks groupTags and group_tags independently (empty camelCase must not shadow snake)', () => {
+    const info = parseOpenLarkConversation({
+      feedId: '81002',
+      isGroup: true,
+      chatMode: 'group',
+      groupTags: [],
+      group_tags: ['外部'],
+    });
+    expect(info?.isExternal).toBe(true);
+
+    const reverse = parseOpenLarkConversation({
+      feedId: '81003',
+      isGroup: true,
+      chatMode: 'group',
+      groupTags: ['External'],
+      group_tags: [],
+    });
+    expect(reverse?.isExternal).toBe(true);
+  });
+
+  it('P1-3: matches external tags exactly after trim+lowercase, not by substring', () => {
+    const nonExternal = ['非外部', '外部协作组', '非External', 'external-ish'];
+    nonExternal.forEach((tag, index) => {
+      const info = parseOpenLarkConversation({
+        feedId: `8200${index}`,
+        isGroup: true,
+        chatMode: 'group',
+        groupTags: [tag],
+      });
+      // The record is a complete internal group shape with a custom tag.
+      expect(info?.isExternal, `tag ${tag} must not be external`).toBe(false);
+    });
+    const canonical = ['外部', ' 外部 ', 'external', 'External', '  EXTERNAL '];
+    canonical.forEach((tag, index) => {
+      const info = parseOpenLarkConversation({
+        feedId: `8300${index}`,
+        isGroup: true,
+        chatMode: 'group',
+        groupTags: [tag],
+      });
+      expect(info?.isExternal, `tag ${tag} must be external`).toBe(true);
+    });
+  });
+
+  it('P1-3: reads compact agent-view flags[] external markers', () => {
+    const p2p = parseOpenLarkConversation({
+      feedId: '90001',
+      chatMode: 'direct',
+      flags: ['isExternal'],
+    });
+    expect(p2p?.isExternal).toBe(true);
+
+    const group = parseOpenLarkConversation({
+      feedId: '90002',
+      chatMode: 'group',
+      flags: ['isGroup', 'isExternalGroup'],
+    });
+    expect(group?.isExternal).toBe(true);
+  });
+
+  it('P2-1: redacting the full text before truncation prevents a secret-prefix leak', () => {
+    const registry = new SecretRegistry();
+    const token = 'ol_probe_secret_token_987654321';
+    registry.register(token);
+    const full = `${'x'.repeat(7_990)}${token}${'y'.repeat(120)}`;
+    expect(full.length).toBeGreaterThan(8_000);
+
+    // Head order: redact full -> sanitize/truncate.
+    const headText = sanitizeInboundEventText(registry.redactString(full));
+    expect(headText.length).toBe(8_000);
+    expect(headText).not.toContain(token);
+    expect(headText).not.toContain(token.slice(0, 10));
+    expect(headText).toContain('[REDACTED]');
+
+    // Base order (truncate -> redact) leaves the cross-boundary prefix behind.
+    const baseOrder = registry.redactString(sanitizeInboundEventText(full));
+    expect(baseOrder).toContain(token.slice(0, 10));
   });
 });

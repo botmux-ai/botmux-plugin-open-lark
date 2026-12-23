@@ -340,7 +340,13 @@ describe('imUserBridge generic read-only inbound polling', () => {
     });
     expect(cached.status, cached.rawText).toBe(200);
     expect((cached.json.events as unknown[]).length).toBe(1);
-    expect(ctx.mock.requests.some(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`)).toBe(false);
+    // Routing metadata may be cached, but external scope is a security
+    // authorization and must be re-confirmed with a fresh detail fetch on
+    // every poll (a group can gain an external member since the last poll).
+    expect(
+      ctx.mock.requests.filter(request => request.pathname === `/agent/v1/conversations/${GROUP_FEED}`).length,
+      'external scope must be freshly re-confirmed',
+    ).toBe(1);
     expect(ctx.mock.requests.some(request => request.pathname === '/agent/v1/me')).toBe(false);
   });
 

@@ -51,6 +51,13 @@ import { BridgeProtocolError } from './errors.ts';
 import { deriveStableClientId } from './client-id.ts';
 import { sanitizeInboundEventText } from './inbound-text.ts';
 import {
+  INBOUND_RESPONSE_BUDGET_BYTES,
+  INBOUND_RESPONSE_MAX_BYTES,
+  fitEventsToByteBudget,
+  measureJsonBytes,
+  shrinkPollLimit,
+} from './response-budget.ts';
+import {
   mergeMessageCandidates,
   validateImUserBridgeAttachments,
   type ValidatedImUserBridgeAttachment,
@@ -607,27 +614,51 @@ export class ImUserBridgeEngine {
     }
   }
 
-  private async getInboundConversation(
+  /**
+   * Read routing metadata from the short-lived cache. This is ONLY a
+   * non-authoritative fallback for display/routing fields; the external-scope
+   * authorization decision must never reuse a cached `isExternal`/
+   * `detailComplete` value (a group can gain an external member at any time).
+   */
+  private getCachedConversationRouting(
+    nsKey: string,
+    feedId: string,
+  ): OpenLarkConversationInfo | undefined {
+    const cached = this.inboundConversationCache.get(`${nsKey}:${feedId}`);
+    if (!cached || cached.expiresAt <= this.now()) return undefined;
+    const { isExternal: _isExternal, detailComplete: _detailComplete, ...routing } = cached.value;
+    return routing;
+  }
+
+  private storeConversationRouting(cacheKey: string, info: OpenLarkConversationInfo): void {
+    if (this.inboundConversationCache.size >= MAX_INBOUND_CONVERSATION_CACHE) {
+      const oldest = this.inboundConversationCache.keys().next().value;
+      if (oldest) this.inboundConversationCache.delete(oldest);
+    }
+    this.inboundConversationCache.set(cacheKey, {
+      value: info,
+      expiresAt: this.now() + INBOUND_CONVERSATION_TTL_MS,
+    });
+  }
+
+  /**
+   * Freshly fetch conversation detail for an inbound event. External scope is a
+   * security authorization, so the 60s routing cache must not be served as
+   * proof across polls; concurrent callers for the same feed share one
+   * in-flight request within the engine.
+   */
+  private async fetchInboundConversationFresh(
     client: OpenLarkClient,
     nsKey: string,
     feedId: string,
     timeoutMs = 3_000,
   ): Promise<OpenLarkConversationInfo> {
     const cacheKey = `${nsKey}:${feedId}`;
-    const cached = this.inboundConversationCache.get(cacheKey);
-    if (cached && cached.expiresAt > this.now()) return cached.value;
     const inFlight = this.inboundConversationInFlight.get(cacheKey);
     if (inFlight) return inFlight;
     const request = (async () => {
       const info = await client.getConversation(feedId, { timeoutMs });
-      if (this.inboundConversationCache.size >= MAX_INBOUND_CONVERSATION_CACHE) {
-        const oldest = this.inboundConversationCache.keys().next().value;
-        if (oldest) this.inboundConversationCache.delete(oldest);
-      }
-      this.inboundConversationCache.set(cacheKey, {
-        value: info,
-        expiresAt: this.now() + INBOUND_CONVERSATION_TTL_MS,
-      });
+      this.storeConversationRouting(cacheKey, info);
       return info;
     })();
     this.inboundConversationInFlight.set(cacheKey, request);
@@ -695,9 +726,11 @@ export class ImUserBridgeEngine {
         isSelf: message.isMine === true || sameIdentity(senderIdentity, self),
       },
       mentions,
-      // Protocol boundary: strip forbidden controls and cap at 8000 UTF-16
-      // units (surrogate-safe) so a poison-pill text cannot fail the whole poll.
-      text: sanitizeInboundEventText(message.text),
+      // Redact the FULL text before any length truncation so a registered
+      // secret straddling the 8000 boundary cannot leave a matchable prefix.
+      // Then strip forbidden controls and cap at 8000 UTF-16 units
+      // (surrogate-safe) so a poison-pill text cannot fail the whole poll.
+      text: sanitizeInboundEventText(this.registry.redactString(message.text ?? '')),
       hasAttachments: message.hasAttachments,
       createdAtMs: message.createTimeMs ?? this.now(),
     };
@@ -750,22 +783,30 @@ export class ImUserBridgeEngine {
       return null;
     }
     change = { ...change, message };
+    // Explicit external evidence on the inline change/where record is monotonic:
+    // a later sparse-synthesized `isExternal:false` must never downgrade it.
+    const inlineExternalEvidence = message.conversation?.isExternal === true;
+    // The 60s cache contributes routing fields only, never the authorization.
+    const cachedRouting = this.getCachedConversationRouting(nsKey, feedId);
     let conversation: OpenLarkConversationInfo = {
+      ...cachedRouting,
       ...message.conversation,
       feedId,
     };
-    // Only a successfully fetched, complete conversation detail may resolve
+    // Only a freshly fetched, shape-complete conversation detail may resolve
     // the sparse external flags to "internal". Failure/timeout/budget/partial
     // all leave this false so buildInboundEvent stays fail-closed.
     let externalScopeConfirmed = false;
+    let freshExternalEvidence = false;
     if (Date.now() < deadline) {
       try {
-        const detail = await this.getInboundConversation(
+        const detail = await this.fetchInboundConversationFresh(
           client,
           nsKey,
           feedId,
           Math.max(1, Math.min(3_000, deadline - Date.now())),
         );
+        freshExternalEvidence = detail.isExternal === true;
         conversation = {
           ...conversation,
           ...detail,
@@ -779,6 +820,10 @@ export class ImUserBridgeEngine {
     } else {
       telemetry.degraded = true;
       telemetry.budgetExhausted = true;
+    }
+    if (inlineExternalEvidence || freshExternalEvidence) {
+      // Monotonic OR across every source; never let a synthesized false win.
+      conversation = { ...conversation, isExternal: true };
     }
     if (conversation.openChatId) {
       try {
@@ -838,11 +883,113 @@ export class ImUserBridgeEngine {
     if (!self.id.trim()) {
       throw new BridgeProtocolError(503, 'self_unavailable', 'Open Lark did not provide a non-empty self.id.');
     }
+    const enrichStartedAt = Date.now();
+    const deadline = enrichStartedAt + this.inboundEnrichBudgetMs;
+
+    // Byte-budget aware paging. A page of max-length CJK texts can cross Core's
+    // 1 MiB response cap once the `messages` + `events` aliases are both
+    // serialized. On overflow we re-read the SAME `since` with a halved limit;
+    // the returned cursor belongs to that smaller page, so no unreturned
+    // message is skipped and the cursor is never pushed past them.
+    let activeLimit = limit;
+    let window = await this.pollInboundWindow({
+      client,
+      nsKey,
+      self,
+      since,
+      waitSec,
+      limit: activeLimit,
+      deadline,
+    });
+    let built = this.buildInboundPollResponse(window.polled, self, window.events);
+    let bodyBytes = measureJsonBytes(built.response);
+    let shrinkAttempts = 0;
+    while (
+      bodyBytes > INBOUND_RESPONSE_BUDGET_BYTES &&
+      window.events.length > 1 &&
+      activeLimit > 1 &&
+      shrinkAttempts < 8
+    ) {
+      activeLimit = shrinkPollLimit(activeLimit);
+      shrinkAttempts += 1;
+      window = await this.pollInboundWindow({
+        client,
+        nsKey,
+        self,
+        since,
+        waitSec: 0,
+        limit: activeLimit,
+        deadline,
+      });
+      built = this.buildInboundPollResponse(window.polled, self, window.events);
+      bodyBytes = measureJsonBytes(built.response);
+    }
+    // Last-resort fit for a single batch carrying extreme metadata/text.
+    if (bodyBytes > INBOUND_RESPONSE_BUDGET_BYTES) {
+      const fitted = fitEventsToByteBudget(
+        built.safeEvents,
+        INBOUND_RESPONSE_BUDGET_BYTES,
+        candidateEvents =>
+          measureJsonBytes({ ...built.response, events: candidateEvents, messages: candidateEvents }),
+      );
+      built = this.buildInboundPollResponse(window.polled, self, fitted);
+      bodyBytes = measureJsonBytes(built.response);
+      if (bodyBytes > INBOUND_RESPONSE_MAX_BYTES) {
+        this.safeWarn(`Inbound poll response still exceeds ${INBOUND_RESPONSE_MAX_BYTES} bytes after budget fit`);
+      }
+    }
+
+    const mapped = window.mapped;
+    const count = (selector: (telemetry: InboundItemTelemetry) => boolean) =>
+      mapped.filter(item => selector(item.telemetry)).length;
+    const events = window.events;
+    const dropped = window.polled.telemetry.parseNull + count(item => item.dropped);
+    const degraded = count(item => item.degraded);
+    if (dropped > 0 || degraded > 0 || shrinkAttempts > 0) {
+      this.safeWarn(JSON.stringify({
+        event: 'inbound_poll',
+        level: 'warn',
+        received: window.polled.telemetry.received,
+        returned: events.length,
+        dropped,
+        degraded,
+        parseNull: window.polled.telemetry.parseNull,
+        missingFeedId: count(item => item.missingFeedId),
+        emptyEnvelope: count(item => item.emptyEnvelope),
+        filteredSystem: window.polled.telemetry.filteredSystem,
+        filteredRemoved: window.polled.telemetry.filteredRemoved,
+        detailDegraded: count(item => item.detailDegraded),
+        conversationDegraded: count(item => item.conversationDegraded),
+        cacheDegraded: count(item => item.cacheDegraded),
+        budgetExhausted: count(item => item.budgetExhausted),
+        errors: count(item => item.error),
+        byteShrinkAttempts: shrinkAttempts,
+        responseBytes: bodyBytes,
+        enrichBudgetMs: this.inboundEnrichBudgetMs,
+        enrichElapsedMs: Date.now() - enrichStartedAt,
+      }));
+    }
+    return built.response;
+  }
+
+  /** Pull one changes page and enrich every change into inbound events. */
+  private async pollInboundWindow(args: {
+    client: OpenLarkClient;
+    nsKey: string;
+    self: ImUserBridgeSelf;
+    since: string;
+    waitSec: number;
+    limit: number;
+    deadline: number;
+  }): Promise<{
+    polled: Awaited<ReturnType<OpenLarkClient['pollMessageChanges']>>;
+    mapped: Array<{ event: ImUserBridgeInboundEvent | null; telemetry: InboundItemTelemetry }>;
+    events: ImUserBridgeInboundEvent[];
+  }> {
+    const { client, nsKey, self, since, waitSec, limit, deadline } = args;
     const polled = await this.mapUpstreamErrors(() =>
       client.pollMessageChanges({ since, waitSec, limit, items: 0 }),
     );
-    const enrichStartedAt = Date.now();
-    const deadline = enrichStartedAt + this.inboundEnrichBudgetMs;
     const mapped = await mapWithConcurrency(
       polled.changes,
       INBOUND_ENRICH_CONCURRENCY,
@@ -867,36 +1014,18 @@ export class ImUserBridgeEngine {
         }
       },
     );
-    const count = (selector: (telemetry: InboundItemTelemetry) => boolean) =>
-      mapped.filter(item => selector(item.telemetry)).length;
     const events = mapped
       .map(item => item.event)
       .filter((event): event is ImUserBridgeInboundEvent => event !== null);
-    const dropped = polled.telemetry.parseNull + count(item => item.dropped);
-    const degraded = count(item => item.degraded);
-    if (dropped > 0 || degraded > 0) {
-      this.safeWarn(JSON.stringify({
-        event: 'inbound_poll',
-        level: 'warn',
-        received: polled.telemetry.received,
-        returned: events.length,
-        dropped,
-        degraded,
-        parseNull: polled.telemetry.parseNull,
-        missingFeedId: count(item => item.missingFeedId),
-        emptyEnvelope: count(item => item.emptyEnvelope),
-        filteredSystem: polled.telemetry.filteredSystem,
-        filteredRemoved: polled.telemetry.filteredRemoved,
-        detailDegraded: count(item => item.detailDegraded),
-        conversationDegraded: count(item => item.conversationDegraded),
-        cacheDegraded: count(item => item.cacheDegraded),
-        budgetExhausted: count(item => item.budgetExhausted),
-        errors: count(item => item.error),
-        enrichBudgetMs: this.inboundEnrichBudgetMs,
-        enrichElapsedMs: Date.now() - enrichStartedAt,
-      }));
-    }
-    // Redact before adding the transitional alias so both fields share sanitized data.
+    return { polled, mapped, events };
+  }
+
+  /** Redact the envelope and enforce the per-event text contract on both aliases. */
+  private buildInboundPollResponse(
+    polled: Awaited<ReturnType<OpenLarkClient['pollMessageChanges']>>,
+    self: ImUserBridgeSelf,
+    events: ImUserBridgeInboundEvent[],
+  ): { response: ImUserBridgeInboundPollResponse; safeEvents: ImUserBridgeInboundEvent[] } {
     const redacted = this.registry.redactUnknown({
       ok: true,
       cursor: polled.cursor,
@@ -910,7 +1039,8 @@ export class ImUserBridgeEngine {
       ...event,
       text: sanitizeInboundEventText(event.text),
     }));
-    return { ...redacted, events: safeEvents, messages: safeEvents };
+    const response = { ...redacted, events: safeEvents, messages: safeEvents } as ImUserBridgeInboundPollResponse;
+    return { response, safeEvents };
   }
 
   /**

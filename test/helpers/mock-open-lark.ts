@@ -742,15 +742,28 @@ export class MockOpenLarkServer {
         this.sendJson(res, 404, { code: 'chat_not_found', message: 'Conversation not found' });
         return;
       }
-      this.sendJson(res, 200, {
+      const isP2p = conv.isP2p ?? false;
+      const external = conv.isExternal ?? false;
+      const chatMode = conv.chatMode ?? (isP2p ? 'direct' : 'group');
+      // Faithful to the real Open Lark conversationView sparse contract:
+      // isGroup/chatMode are always present, groups always carry groupTags
+      // (possibly []), and external flags are omitted for internal chats.
+      const wire: Record<string, unknown> = {
         feedId: conv.feedId,
         openChatId: conv.openChatId,
-        chatType: conv.chatType ?? 'group',
-        chatMode: conv.chatMode ?? (conv.isP2p ? 'direct' : 'group'),
-        isP2p: conv.isP2p ?? false,
-        isExternal: conv.isExternal ?? false,
+        chatType: conv.chatType ?? (isP2p ? 'p2p' : 'group'),
+        chatMode,
+        isP2p,
+        isGroup: !isP2p,
         name: conv.name ?? conv.openChatId,
-      });
+      };
+      if (!isP2p) {
+        wire.groupTags = external ? ['外部'] : [];
+      }
+      if (external) {
+        wire[isP2p ? 'isExternal' : 'isExternalGroup'] = true;
+      }
+      this.sendJson(res, 200, wire);
       return;
     }
 
