@@ -151,6 +151,16 @@ export class MockOpenLarkServer {
   readonly changeBatches: MockMessageChangeBatch[] = [];
   coldChangeCursor = 'cursor-cold';
   changesDelayMs = 0;
+  /**
+   * Optional latency injected into matching requests, used by deadline/timing
+   * regression tests. Match is `${method} ${pathnamePrefix}`; longest prefix
+   * wins. Empty by default so existing tests are unaffected.
+   */
+  readonly routeDelays: Array<{ method: string; pathPrefix: string; delayMs: number }> = [];
+
+  setRouteDelay(method: string, pathPrefix: string, delayMs: number): void {
+    this.routeDelays.push({ method: method.toUpperCase(), pathPrefix, delayMs });
+  }
   emojiItems: Array<Record<string, unknown>> = [
     { key: 'OK', label: 'OK', imageUrl: '/agent/v1/media/emoji_ok_v2.png', skinKeys: [] },
     { key: 'THUMBSUP', label: 'Thumbs up', imageUrl: '/agent/v1/media/emoji_thumbsup_v2.png', skinKeys: [] },
@@ -645,6 +655,13 @@ export class MockOpenLarkServer {
     if (!this.checkAuth(req, res)) return;
     if (!this.validateRequestContracts(method, url.pathname, query, body, res)) return;
 
+    const matchedDelay = this.routeDelays
+      .filter(entry => entry.method === method && url.pathname.startsWith(entry.pathPrefix))
+      .sort((a, b) => b.pathPrefix.length - a.pathPrefix.length)[0];
+    if (matchedDelay && matchedDelay.delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, matchedDelay.delayMs));
+    }
+
     const override = this.responseOverrides.get(`${method} ${url.pathname}`);
     if (override) {
       this.sendJson(res, override.status, override.body);
@@ -742,15 +759,28 @@ export class MockOpenLarkServer {
         this.sendJson(res, 404, { code: 'chat_not_found', message: 'Conversation not found' });
         return;
       }
-      this.sendJson(res, 200, {
+      const isP2p = conv.isP2p ?? false;
+      const external = conv.isExternal ?? false;
+      const chatMode = conv.chatMode ?? (isP2p ? 'direct' : 'group');
+      // Faithful to the real Open Lark conversationView sparse contract:
+      // isGroup/chatMode are always present, groups always carry groupTags
+      // (possibly []), and external flags are omitted for internal chats.
+      const wire: Record<string, unknown> = {
         feedId: conv.feedId,
         openChatId: conv.openChatId,
-        chatType: conv.chatType ?? 'group',
-        chatMode: conv.chatMode ?? (conv.isP2p ? 'direct' : 'group'),
-        isP2p: conv.isP2p ?? false,
-        isExternal: conv.isExternal ?? false,
+        chatType: conv.chatType ?? (isP2p ? 'p2p' : 'group'),
+        chatMode,
+        isP2p,
+        isGroup: !isP2p,
         name: conv.name ?? conv.openChatId,
-      });
+      };
+      if (!isP2p) {
+        wire.groupTags = external ? ['外部'] : [];
+      }
+      if (external) {
+        wire[isP2p ? 'isExternal' : 'isExternalGroup'] = true;
+      }
+      this.sendJson(res, 200, wire);
       return;
     }
 
